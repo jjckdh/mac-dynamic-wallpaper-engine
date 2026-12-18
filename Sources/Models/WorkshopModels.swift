@@ -18,6 +18,25 @@ enum WorkshopSortOption: String, CaseIterable {
             return "最新发布"
         }
     }
+
+    /// `EPublishedFileQueryType` used by IPublishedFileService/QueryFiles.
+    var queryFilesType: Int {
+        switch self {
+        case .trend:
+            return 3 // RankedByTrend
+        case .totalSubscribers:
+            return 9 // RankedByTotalUniqueSubscriptions
+        case .topRated:
+            return 0 // RankedByVote
+        case .mostRecent:
+            return 1 // RankedByPublicationDate
+        }
+    }
+
+    /// RankedByTrend requires a day window; 7 days matches the workshop's weekly trend.
+    var queryFilesDays: Int? {
+        self == .trend ? 7 : nil
+    }
 }
 
 enum WorkshopCategoryTag: String, CaseIterable {

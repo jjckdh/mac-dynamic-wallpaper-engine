@@ -3,6 +3,7 @@ import AVFoundation
 import Foundation
 import Metal
 import ScreenSaver
+import Vision
 
 @main
 struct AppEntry {
@@ -448,6 +449,109 @@ private enum SelfTestRunner {
             "全勾选年龄分级不应附加任何年龄过滤参数: \(allAgesStr)"
         )
 
+        // 4b. QueryFiles Web API replaces the steamcommunity.com HTML page for logged-in browsing
+        let queryURL = SteamWorkshopService.buildWorkshopQueryFilesURL(
+            searchText: "aurora",
+            sort: .trend,
+            category: .landscape,
+            ageFilter: .defaultFilter,
+            page: 2,
+            accessToken: "mock_access_token"
+        )
+        let queryComponents = queryURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        let queryMap = Dictionary(uniqueKeysWithValues: (queryComponents?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        try assertTrue(
+            queryComponents?.host == "api.steampowered.com"
+                && queryComponents?.path == "/IPublishedFileService/QueryFiles/v1/"
+                && queryMap["appid"] == "431960"
+                && queryMap["query_type"] == "3"
+                && queryMap["days"] == "7"
+                && queryMap["page"] == "2"
+                && queryMap["numperpage"] == "30"
+                && queryMap["match_all_tags"] == "true"
+                && queryMap["return_short_description"] == "true"
+                && queryMap["access_token"] == "mock_access_token"
+                && queryMap["search_text"] == "aurora"
+                && queryMap["requiredtags[0]"] == "Video"
+                && queryMap["requiredtags[1]"] == "Landscape"
+                && queryMap["requiredtags[2]"] == "Everyone"
+                && queryMap["excludedtags[0]"] == "Questionable"
+                && queryMap["excludedtags[1]"] == "Mature",
+            "QueryFiles 工坊 API 请求参数构建异常: \(queryMap)"
+        )
+        try assertTrue(
+            WorkshopSortOption.trend.queryFilesType == 3
+                && WorkshopSortOption.totalSubscribers.queryFilesType == 9
+                && WorkshopSortOption.topRated.queryFilesType == 0
+                && WorkshopSortOption.mostRecent.queryFilesType == 1
+                && WorkshopSortOption.trend.queryFilesDays == 7
+                && WorkshopSortOption.mostRecent.queryFilesDays == nil,
+            "工坊排序到 QueryFiles query_type 的映射异常"
+        )
+        try assertTrue(
+            SteamWorkshopService.buildWorkshopQueryFilesURL(
+                searchText: "",
+                sort: .trend,
+                category: .allVideo,
+                page: 1,
+                accessToken: "  "
+            ) == nil,
+            "没有 access_token 时 QueryFiles URL 应为空"
+        )
+        let queryTwoAgesURL = SteamWorkshopService.buildWorkshopQueryFilesURL(
+            searchText: "",
+            sort: .mostRecent,
+            category: .allVideo,
+            ageFilter: WorkshopAgeRatingFilter(showEveryone: true, showQuestionable: true, showMature: false),
+            page: 1,
+            accessToken: "mock_access_token"
+        )
+        let twoAgesMap = Dictionary(uniqueKeysWithValues: (URLComponents(url: queryTwoAgesURL!, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        try assertTrue(
+            twoAgesMap["query_type"] == "1"
+                && twoAgesMap["days"] == nil
+                && twoAgesMap["requiredtags[0]"] == "Video"
+                && twoAgesMap["requiredtags[1]"] == nil
+                && twoAgesMap["excludedtags[0]"] == "Mature"
+                && twoAgesMap["excludedtags[1]"] == nil,
+            "QueryFiles 双年龄分级筛选参数异常: \(twoAgesMap)"
+        )
+        let queryAllAgesURL = SteamWorkshopService.buildWorkshopQueryFilesURL(
+            searchText: "",
+            sort: .totalSubscribers,
+            category: .allVideo,
+            ageFilter: WorkshopAgeRatingFilter(showEveryone: true, showQuestionable: true, showMature: true),
+            page: 1,
+            accessToken: "mock_access_token"
+        )
+        let allAgesMap = Dictionary(uniqueKeysWithValues: (URLComponents(url: queryAllAgesURL!, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        try assertTrue(
+            allAgesMap["query_type"] == "9"
+                && allAgesMap["requiredtags[0]"] == "Video"
+                && allAgesMap["requiredtags[1]"] == nil
+                && allAgesMap["excludedtags[0]"] == nil,
+            "QueryFiles 全年龄筛选不应附加年龄标签: \(allAgesMap)"
+        )
+
+        let queryJSON = """
+        {"response":{"total":4,"publishedfiledetails":[
+          {"result":1,"publishedfileid":"3854624434","title":"极光流体 &amp; 深空夜色","preview_url":"https://images.steamusercontent.com/a"},
+          {"result":1,"publishedfileid":"3854744485","title":"暖铜波浪","preview_url":""},
+          {"result":9,"publishedfileid":"1111111111","title":"无权访问的条目","preview_url":""},
+          {"result":1,"publishedfileid":"3854744485","title":"重复条目","preview_url":""}
+        ]}}
+        """
+        let apiItems = try SteamWorkshopService.parseQueryFilesResponse(Data(queryJSON.utf8), tagLabel: "全部视频")
+        try assertTrue(apiItems.count == 2, "QueryFiles 响应解析数量异常: \(apiItems.count)")
+        try assertTrue(
+            apiItems[0].id == "3854624434"
+                && apiItems[0].title == "极光流体 & 深空夜色"
+                && apiItems[0].previewImageURL == "https://images.steamusercontent.com/a"
+                && apiItems[0].detailURL == "https://steamcommunity.com/sharedfiles/filedetails/?id=3854624434"
+                && apiItems[0].tagLabel == "全部视频",
+            "QueryFiles 响应条目映射异常: \(apiItems.first?.title ?? "nil")"
+        )
+
         let sampleSSR = """
         <div>
           <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3854624434" class="x"><img src="https://images.steamusercontent.com/ugc/111/?imw=322&amp;imh=322" alt="极光流体 &amp; 深空夜色"/></a>
@@ -510,6 +614,79 @@ private enum SelfTestRunner {
         let qrImg = SteamAccountStoreParser.renderQRImage(fromUnicodeHalfBlockLines: sampleQRLines, targetPixels: 240)
         try assertTrue(qrImg != nil && (qrImg?.size.width ?? 0) >= 240, "Unicode 半块字符渲染二维码失败")
 
+        // Native Core Image QR rendering must be decodable back to the exact challenge URL
+        let qrURL = "https://s.team/q/1/1234567890123456789"
+        guard let nativeQRImage = SteamQRCodeImageRenderer.renderImage(for: qrURL, targetPixels: 480),
+              let nativeQRRep = NSBitmapImageRep(data: nativeQRImage.tiffRepresentation ?? Data()),
+              let nativeQRCG = nativeQRRep.cgImage else {
+            throw NSError(domain: "SelfTest", code: 10, userInfo: [NSLocalizedDescriptionKey: "Core Image 二维码渲染失败"])
+        }
+        try assertTrue(
+            nativeQRCG.width >= 200 && abs(nativeQRCG.width - nativeQRCG.height) <= 1,
+            "Core Image 二维码尺寸异常: \(nativeQRCG.width)x\(nativeQRCG.height)"
+        )
+        let qrDetect = VNDetectBarcodesRequest()
+        qrDetect.symbologies = [.qr]
+        try VNImageRequestHandler(cgImage: nativeQRCG, options: [:]).perform([qrDetect])
+        let decodedQR = (qrDetect.results?.first as? VNBarcodeObservation)?.payloadStringValue
+        try assertTrue(decodedQR == qrURL, "Core Image 二维码无法被 Vision 解码: \(decodedQR ?? "nil")")
+
+        // Steam QR auth Web API payload parsing
+        let beginJSON = """
+        {"response":{"client_id":"12345678901234567890","challenge_url":"https://s.team/q/1/12345678901234567890","request_id":"YWJjZGVmZ2g=","interval":5,"allowed_confirmations":[{"confirmation_type":4},{"confirmation_type":3}],"version":1}}
+        """
+        let beginPayload = try SteamWebQRPayloadParser.parseBegin(data: Data(beginJSON.utf8))
+        try assertTrue(
+            beginPayload.clientID == "12345678901234567890"
+                && beginPayload.requestID == "YWJjZGVmZ2g="
+                && beginPayload.challengeURL == "https://s.team/q/1/12345678901234567890"
+                && beginPayload.interval == 5
+                && beginPayload.allowedConfirmationTypes == [4, 3],
+            "BeginAuthSessionViaQR 响应解析异常"
+        )
+        let pollRefreshJSON = """
+        {"response":{"new_client_id":"111","new_challenge_url":"https://s.team/q/1/111","had_remote_interaction":false}}
+        """
+        let pollRefresh = try SteamWebQRPayloadParser.parsePoll(data: Data(pollRefreshJSON.utf8))
+        try assertTrue(
+            pollRefresh.newClientID == "111"
+                && pollRefresh.newChallengeURL == "https://s.team/q/1/111"
+                && pollRefresh.refreshToken == nil,
+            "PollAuthSessionStatus 二维码刷新响应解析异常"
+        )
+        let pollSuccessJSON = """
+        {"response":{"refresh_token":"mock_refresh_token","access_token":"mock_access_token","account_name":"steam_demo_user","had_remote_interaction":true}}
+        """
+        let pollSuccess = try SteamWebQRPayloadParser.parsePoll(data: Data(pollSuccessJSON.utf8))
+        try assertTrue(
+            pollSuccess.accountName == "steam_demo_user"
+                && pollSuccess.refreshToken == "mock_refresh_token"
+                && pollSuccess.accessToken == "mock_access_token"
+                && pollSuccess.hadRemoteInteraction,
+            "PollAuthSessionStatus 登录成功响应解析异常"
+        )
+
+        // DepotDownloader IsolatedStorage identity directory name + account.config roundtrip
+        let identityDir = DepotDownloaderAccountStore.identityDirectoryName(
+            forExecutablePath: "/Users/me/Library/Application Support/MacDynamicWallpaperEngine/depotdownloader/DepotDownloader"
+        )
+        try assertTrue(
+            identityDir == "Url.mcmmdkbbyd3xyqo55zt3yiqrirmouwjb",
+            "DepotDownloader IsolatedStorage 身份目录哈希异常: \(identityDir)"
+        )
+        if let accountConfig = DepotDownloaderAccountStore.accountConfigData(
+            accountName: "steam_demo_user",
+            refreshToken: "mock_refresh_token"
+        ) {
+            let roundtrip = SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: accountConfig)
+            try assertTrue(
+                roundtrip["steam_demo_user"] == "mock_refresh_token",
+                "DepotDownloader account.config 写入格式往返解析异常: \(roundtrip)"
+            )
+        } else {
+            try assertTrue(false, "DepotDownloader account.config 压缩失败")
+        }
+
         let mockUnifiedSession = SteamUnifiedSession(
             accountName: "steam_demo_user",
             steamID: 76561198000000001,
@@ -553,7 +730,7 @@ private enum SelfTestRunner {
         panel.updateCatalog(parsedCatalog, downloadedIDs: ["3854624434"], downloadedTitles: [])
         panel.setLogExpanded(true)
 
-        print("[PASS] 8/8 最小化防黑闪判定、Steam 工坊 HTML 解析、workshopItemID 已下载追踪与商店视图验证")
+        print("[PASS] 8/8 最小化防黑闪判定、Steam 工坊 QueryFiles 接口与 HTML 解析、workshopItemID 已下载追踪与商店视图验证")
     }
 
     static func verifyUI(outputDir: String) -> Bool {

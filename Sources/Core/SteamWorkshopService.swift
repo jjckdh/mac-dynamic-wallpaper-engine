@@ -56,8 +56,7 @@ final class SteamWorkshopService {
     private let stateQueue = DispatchQueue(label: "cn.ncu.mdwe.steamcmd.state")
     private var activeProcess: Process?
     private var cancelRequested = false
-    private var activeQRProcess: Process?
-    private var qrCancelRequested = false
+    private var activeQRClient: SteamWebQRLoginClient?
     private var qrSessionGeneration = 0
     private let injectedDownloadsDirectory: URL?
     private let previewCache: NSCache<NSString, NSImage> = {
@@ -292,11 +291,13 @@ final class SteamWorkshopService {
     }
 
     func cancelActiveQRLogin() {
-        stateQueue.sync {
-            qrCancelRequested = true
+        let client: SteamWebQRLoginClient? = stateQueue.sync {
             qrSessionGeneration += 1
-            activeQRProcess?.terminate()
+            let current = activeQRClient
+            activeQRClient = nil
+            return current
         }
+        client?.cancel()
     }
 
     func startQRLogin(
@@ -306,345 +307,184 @@ final class SteamWorkshopService {
         completion: @escaping (Result<SteamUnifiedSession, Error>) -> Void
     ) {
         let generation: Int = stateQueue.sync {
-            qrCancelRequested = false
             qrSessionGeneration += 1
             return qrSessionGeneration
         }
+        let client = SteamWebQRLoginClient()
+        let previousClient: SteamWebQRLoginClient? = stateQueue.sync {
+            let previous = activeQRClient
+            activeQRClient = client
+            return previous
+        }
+        previousClient?.cancel()
 
-        func isCurrentGeneration() -> Bool {
-            stateQueue.sync { self.qrSessionGeneration == generation }
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.stateQueue.sync(execute: { self.qrSessionGeneration == generation }) else { return }
+            onStatus("正在向 Steam 请求登录二维码...")
+            logHandler("[扫码] 正在通过 Steam 官方登录接口获取二维码...")
         }
 
-        func runQRProcess(execURL: URL) {
-            guard isCurrentGeneration() else { return }
-            ensureDirectories()
-            for file in SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [self.depotDownloaderHomeDirectory]) {
-                let data = try? Data(contentsOf: file)
-                let valid = data.map { !$0.isEmpty && !SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: $0).isEmpty } ?? false
-                if !valid {
-                    try? FileManager.default.removeItem(at: file)
-                }
-            }
-            DispatchQueue.main.async {
-                guard isCurrentGeneration() else { return }
-                onStatus("正在向 Steam 请求登录二维码...")
-                logHandler("[扫码] 正在启动统一扫码认证流程...")
-            }
-
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self, isCurrentGeneration() else { return }
-                let proc = Process()
-                proc.executableURL = execURL
-                proc.arguments = ["-app", Self.workshopAppID, "-os", "windows", "-manifest-only", "-qr", "-remember-password"]
-                proc.currentDirectoryURL = self.depotDownloaderHomeDirectory
-                proc.environment = self.depotDownloaderEnvironment()
-                proc.standardInput = FileHandle.nullDevice
-
-                let outPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = outPipe
-
-                self.stateQueue.sync {
-                    if self.qrSessionGeneration == generation {
-                        self.qrCancelRequested = false
-                        self.activeQRProcess = proc
-                    }
-                }
-
-                let parseQueue = DispatchQueue(label: "cn.ncu.mdwe.qrparse")
-                let processStartTime = Date()
-                var lineBuffer = ""
-                var collectingQR = false
-                var qrLines: [String] = []
-                var qrDebounceWork: DispatchWorkItem?
-                var detectedAccountName: String?
-                var loginConfirmed = false
-                var terminateScheduled = false
-
-                func scheduleFinishAfterAccountConfigFlush() {
-                    guard !terminateScheduled else { return }
-                    terminateScheduled = true
-                    DispatchQueue.global(qos: .userInitiated).async { [weak proc] in
-                        let deadline = Date().addingTimeInterval(12.0)
-                        var confirmedValid = false
-                        while Date() < deadline {
-                            guard isCurrentGeneration() else { return }
-                            if proc?.isRunning != true {
-                                break
-                            }
-                            let files = SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [self.depotDownloaderHomeDirectory])
-                            let hasValid = files.contains { url in
-                                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                                guard mtime >= processStartTime.addingTimeInterval(-1.0),
-                                      let data = try? Data(contentsOf: url),
-                                      data.count >= 64 else {
-                                    return false
-                                }
-                                let tokens = SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: data)
-                                return tokens.values.contains { (SteamAccountStoreParser.decodeJWTPayload($0)?.steamID ?? 0) > 0 }
-                            }
-                            if hasValid {
-                                confirmedValid = true
-                                break
-                            }
-                            Thread.sleep(forTimeInterval: 0.4)
-                        }
-                        if confirmedValid {
-                            Thread.sleep(forTimeInterval: 0.5)
-                        }
-                        if isCurrentGeneration(), proc?.isRunning == true {
-                            proc?.terminate()
-                        }
-                    }
-                }
-
-                func flushQRIfReady() {
-                    guard isCurrentGeneration(), !qrLines.isEmpty else { return }
-                    let snapshot = qrLines
-                    qrLines = []
-                    collectingQR = false
-                    if let img = SteamAccountStoreParser.renderQRImage(fromUnicodeHalfBlockLines: snapshot) {
-                        DispatchQueue.main.async {
-                            guard isCurrentGeneration() else { return }
-                            onQRImage(img)
-                        }
-                    }
-                }
-
-                func processLine(_ rawLine: String) {
-                    guard isCurrentGeneration() else { return }
-                    let clean = SteamAccountStoreParser.stripANSIEscapes(rawLine).replacingOccurrences(of: "\r", with: "")
-                    let trimmed = clean.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                    if clean.contains("Use the Steam Mobile App to sign in") || clean.contains("The QR code has changed") {
-                        qrDebounceWork?.cancel()
-                        collectingQR = true
-                        qrLines = []
-                        DispatchQueue.main.async {
-                            guard isCurrentGeneration() else { return }
-                            onStatus("请打开手机 Steam App 扫一扫确认登录")
-                        }
-                        return
-                    }
-
-                    if collectingQR {
-                        if SteamAccountStoreParser.isQRHalfBlockLine(clean) {
-                            qrLines.append(clean)
-                            qrDebounceWork?.cancel()
-                            let work = DispatchWorkItem {
-                                flushQRIfReady()
-                            }
-                            qrDebounceWork = work
-                            parseQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
-                            return
-                        } else if !trimmed.isEmpty {
-                            qrDebounceWork?.cancel()
-                            flushQRIfReady()
-                        } else if qrLines.count >= 15 {
-                            qrDebounceWork?.cancel()
-                            flushQRIfReady()
-                            return
-                        }
-                    }
-
-                    if !trimmed.isEmpty {
-                        DispatchQueue.main.async {
-                            guard isCurrentGeneration() else { return }
-                            logHandler("[扫码] \(trimmed)")
-                        }
-                    }
-
-                    if let range = trimmed.range(of: "Success! Next time you can login with -username ") {
-                        let rest = String(trimmed[range.upperBound...])
-                        if let parsedUser = rest.split(separator: " ").first.map(String.init), !parsedUser.isEmpty {
-                            detectedAccountName = parsedUser
-                        }
-                        loginConfirmed = true
-                        DispatchQueue.main.async {
-                            guard isCurrentGeneration() else { return }
-                            onStatus("已确认，正在同步登录态...")
-                        }
-                        scheduleFinishAfterAccountConfigFlush()
-                    } else if trimmed.hasPrefix("Logging '") {
-                        let afterPrefix = trimmed.dropFirst("Logging '".count)
-                        if let endQuote = afterPrefix.firstIndex(of: "'") {
-                            let acct = String(afterPrefix[..<endQuote])
-                            if !acct.isEmpty && detectedAccountName == nil {
-                                detectedAccountName = acct
-                            }
-                        }
-                        loginConfirmed = true
-                        DispatchQueue.main.async {
-                            guard isCurrentGeneration() else { return }
-                            onStatus("已确认，正在同步登录态...")
-                        }
-                        scheduleFinishAfterAccountConfigFlush()
-                    } else if trimmed.contains("Got session token") {
-                        loginConfirmed = true
-                        DispatchQueue.main.async {
-                            guard isCurrentGeneration() else { return }
-                            onStatus("已确认，正在同步登录态...")
-                        }
-                        scheduleFinishAfterAccountConfigFlush()
-                    }
-                }
-
-                outPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-                    parseQueue.async {
-                        lineBuffer.append(chunk)
-                        while let nl = lineBuffer.firstIndex(of: "\n") {
-                            let line = String(lineBuffer[..<nl])
-                            lineBuffer.removeSubrange(...nl)
-                            processLine(line)
-                        }
-                    }
-                }
-
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                } catch {
-                    outPipe.fileHandleForReading.readabilityHandler = nil
-                    self.stateQueue.sync {
-                        if self.activeQRProcess === proc {
-                            self.activeQRProcess = nil
-                        }
-                    }
-                    guard isCurrentGeneration() else { return }
-                    DispatchQueue.main.async { completion(.failure(error)) }
-                    return
-                }
-
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                parseQueue.sync {
-                    if !lineBuffer.isEmpty {
-                        processLine(lineBuffer)
-                        lineBuffer = ""
-                    }
-                    qrDebounceWork?.cancel()
-                    flushQRIfReady()
-                }
-
-                let wasCancelled = self.stateQueue.sync { () -> Bool in
-                    if self.activeQRProcess === proc {
-                        self.activeQRProcess = nil
-                    }
-                    return self.qrCancelRequested || self.qrSessionGeneration != generation
-                }
-
-                guard isCurrentGeneration() else { return }
-
-                if wasCancelled && !loginConfirmed {
-                    DispatchQueue.main.async {
-                        completion(.failure(SteamWorkshopError.downloadCancelled))
-                    }
-                    return
-                }
-
-                let configFiles = SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [self.depotDownloaderHomeDirectory])
-                var tokenPair: (account: String, token: String)?
-                for file in configFiles {
-                    if let data = try? Data(contentsOf: file) {
-                        let tokens = SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: data)
-                        if let acct = detectedAccountName,
-                           let match = tokens.first(where: { $0.key.caseInsensitiveCompare(acct) == .orderedSame }) {
-                            tokenPair = (match.key, match.value)
-                            break
-                        } else if let first = tokens.first {
-                            tokenPair = (first.key, first.value)
-                            break
-                        }
-                    }
-                }
-
-                guard let picked = tokenPair,
-                      let jwtInfo = SteamAccountStoreParser.decodeJWTPayload(picked.token) else {
-                    let err = NSError(
+        client.start(
+            onStatusMessage: { [weak self] message in
+                guard let self,
+                      self.stateQueue.sync(execute: { self.qrSessionGeneration == generation }) else { return }
+                onStatus(message)
+            },
+            onChallengeURL: { [weak self] url in
+                guard let self,
+                      self.stateQueue.sync(execute: { self.qrSessionGeneration == generation }) else { return }
+                guard let image = SteamQRCodeImageRenderer.renderImage(for: url) else {
+                    let error = NSError(
                         domain: "SteamWorkshopService",
-                        code: 23,
-                        userInfo: [NSLocalizedDescriptionKey: "未能在本地读取到 Steam 登录凭证，请刷新二维码重试"]
+                        code: 24,
+                        userInfo: [NSLocalizedDescriptionKey: "无法生成 Steam 登录二维码，请点击“刷新二维码”重试"]
                     )
-                    DispatchQueue.main.async { completion(.failure(err)) }
+                    self.stateQueue.sync {
+                        if self.activeQRClient === client {
+                            self.activeQRClient = nil
+                        }
+                    }
+                    client.cancel()
+                    logHandler("[扫码] 登录二维码图像生成失败。")
+                    completion(.failure(error))
                     return
                 }
-
-                DispatchQueue.main.async {
-                    guard isCurrentGeneration() else { return }
-                    onStatus("正在同步创意工坊网页访问令牌...")
-                }
-
-                SteamCMWebTokenClient.generateWebAccessToken(
-                    steamID: jwtInfo.steamID,
-                    refreshToken: picked.token,
-                    timeout: 10.0
-                ) { [weak self] tokenResult in
-                    guard let self, isCurrentGeneration() else { return }
-                    let finalRefresh: String
-                    let finalAccess: String
-                    let accessExp: Date?
-                    var transientWarning: String? = nil
-
-                    switch tokenResult {
-                    case .success(let pair):
-                        finalAccess = pair.accessToken
-                        finalRefresh = (pair.renewedRefreshToken?.isEmpty == false) ? pair.renewedRefreshToken! : picked.token
-                        accessExp = SteamAccountStoreParser.decodeJWTPayload(finalAccess)?.exp ?? Date().addingTimeInterval(20 * 3600)
-                    case .failure(let err):
-                        let nsErr = err as NSError
-                        let explicitInvalidToken = (nsErr.domain == "SteamCMWebTokenClient") && [5, 63, 84, 85].contains(nsErr.code)
-                        if explicitInvalidToken {
-                            DispatchQueue.main.async {
-                                logHandler("[警告] 同步网页令牌失败：\(err.localizedDescription)")
-                                completion(.failure(err))
-                            }
-                            return
-                        }
-                        finalRefresh = picked.token
-                        finalAccess = ""
-                        accessExp = nil
-                        transientWarning = err.localizedDescription
-                    }
-
-                    let session = SteamUnifiedSession(
-                        accountName: picked.account,
-                        steamID: jwtInfo.steamID,
-                        refreshToken: finalRefresh,
-                        accessToken: finalAccess,
-                        accessTokenExpiresAt: accessExp,
-                        savedAt: Date()
-                    )
-                    self.saveUnifiedSession(session)
-                    self.settings.steamUsername = picked.account
-                    self.settings.lastLoginVerifiedAt = Date()
-                    self.saveSettings()
-
-                    DispatchQueue.main.async {
-                        if let warn = transientWarning {
-                            logHandler("[提示] 扫码登录已成功，刷新列表时将自动重试同步分级会话（原因：\(warn)）")
-                        } else {
-                            logHandler("[完成] 已通过二维码统一登录 Steam 账号「\(picked.account)」（工坊浏览与下载已同步就绪）。")
-                        }
-                        completion(.success(session))
+                onStatus("请打开手机 Steam App 扫一扫确认登录")
+                onQRImage(image)
+                logHandler("[扫码] 已显示登录二维码，等待手机 Steam App 扫码确认...")
+            },
+            onRemoteInteraction: { [weak self] in
+                guard let self,
+                      self.stateQueue.sync(execute: { self.qrSessionGeneration == generation }) else { return }
+                onStatus("已扫码，请在手机 Steam App 中确认登录")
+            },
+            completion: { [weak self] result in
+                guard let self,
+                      self.stateQueue.sync(execute: { self.qrSessionGeneration == generation }) else { return }
+                self.stateQueue.sync {
+                    if self.activeQRClient === client {
+                        self.activeQRClient = nil
                     }
                 }
-            }
-        }
-
-        if let existing = resolveDepotDownloaderExecutable() {
-            runQRProcess(execURL: existing)
-        } else {
-            DispatchQueue.main.async {
-                onStatus("首次使用正在下载 Steam 扫码组件...")
-            }
-            installDepotDownloader(logHandler: logHandler) { result in
                 switch result {
-                case .success(let execURL):
-                    runQRProcess(execURL: execURL)
                 case .failure(let error):
                     completion(.failure(error))
+                case .success(let auth):
+                    self.completeWebQRLogin(
+                        auth,
+                        generation: generation,
+                        onStatus: onStatus,
+                        logHandler: logHandler,
+                        completion: completion
+                    )
                 }
+            }
+        )
+    }
+
+    private func completeWebQRLogin(
+        _ auth: SteamWebQRAuthResult,
+        generation: Int,
+        onStatus: @escaping (String) -> Void,
+        logHandler: @escaping (String) -> Void,
+        completion: @escaping (Result<SteamUnifiedSession, Error>) -> Void
+    ) {
+        let tokenInfo = SteamAccountStoreParser.decodeJWTPayload(auth.accessToken)
+            ?? SteamAccountStoreParser.decodeJWTPayload(auth.refreshToken)
+        guard let tokenInfo else {
+            let err = NSError(
+                domain: "SteamWorkshopService",
+                code: 23,
+                userInfo: [NSLocalizedDescriptionKey: "未能解析 Steam 返回的登录凭证，请刷新二维码重试"]
+            )
+            completion(.failure(err))
+            return
+        }
+
+        func saveAndFinish(accessToken: String, expiresAt: Date?, warning: String?) {
+            let session = SteamUnifiedSession(
+                accountName: auth.accountName,
+                steamID: tokenInfo.steamID,
+                refreshToken: auth.refreshToken,
+                accessToken: accessToken,
+                accessTokenExpiresAt: expiresAt,
+                savedAt: Date()
+            )
+            self.saveUnifiedSession(session)
+            self.settings.steamUsername = auth.accountName
+            self.settings.lastLoginVerifiedAt = Date()
+            self.saveSettings()
+
+            // DepotDownloader still powers workshop downloads. Seed its own
+            // account store with this refresh token so `-username ... -remember-password`
+            // keeps working without another QR scan.
+            let executablePaths = [
+                self.depotDownloaderDirectory.appendingPathComponent("DepotDownloader").path,
+                "/opt/homebrew/bin/DepotDownloader",
+                "/usr/local/bin/DepotDownloader"
+            ]
+            let writtenConfigs = DepotDownloaderAccountStore.persistLoginToken(
+                accountName: auth.accountName,
+                refreshToken: auth.refreshToken,
+                executablePaths: executablePaths
+            )
+            if !writtenConfigs.isEmpty {
+                logHandler("[扫码] 已同步 DepotDownloader 本地下载登录凭据。")
+            } else {
+                logHandler("[提示] 未能预置 DepotDownloader 本地登录凭据，下载时将使用当前登录态重试。")
+            }
+
+            if let warning {
+                logHandler("[提示] 扫码登录已成功，获取网页访问令牌时遇到问题（\(warning)），将自动重试。")
+            } else {
+                logHandler("[完成] 已通过二维码统一登录 Steam 账号「\(auth.accountName)」（工坊浏览与下载已同步就绪）。")
+            }
+            completion(.success(session))
+        }
+
+        if !auth.accessToken.isEmpty {
+            onStatus("已确认，正在保存登录态...")
+            let accessExp = SteamAccountStoreParser.decodeJWTPayload(auth.accessToken)?.exp
+                ?? Date().addingTimeInterval(20 * 3600)
+            saveAndFinish(accessToken: auth.accessToken, expiresAt: accessExp, warning: nil)
+            return
+        }
+
+        onStatus("已确认，正在同步创意工坊网页访问令牌...")
+        SteamCMWebTokenClient.generateWebAccessToken(
+            steamID: tokenInfo.steamID,
+            refreshToken: auth.refreshToken,
+            timeout: 10.0
+        ) { [weak self] tokenResult in
+            guard let self,
+                  self.stateQueue.sync(execute: { self.qrSessionGeneration == generation }) else { return }
+            var finalAccess = ""
+            var expiresAt: Date?
+            var warning: String?
+
+            switch tokenResult {
+            case .success(let pair):
+                finalAccess = pair.accessToken
+                expiresAt = SteamAccountStoreParser.decodeJWTPayload(pair.accessToken)?.exp
+                    ?? Date().addingTimeInterval(20 * 3600)
+            case .failure(let err):
+                let nsErr = err as NSError
+                let explicitInvalidToken = (nsErr.domain == "SteamCMWebTokenClient")
+                    && [5, 63, 84, 85].contains(nsErr.code)
+                if explicitInvalidToken {
+                    DispatchQueue.main.async {
+                        logHandler("[警告] 同步网页令牌失败：\(err.localizedDescription)")
+                        completion(.failure(err))
+                    }
+                    return
+                }
+                warning = err.localizedDescription
+                expiresAt = nil
+            }
+
+            DispatchQueue.main.async {
+                saveAndFinish(accessToken: finalAccess, expiresAt: expiresAt, warning: warning)
             }
         }
     }
@@ -1619,6 +1459,137 @@ final class SteamWorkshopService {
         return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
     }
 
+    /// Builds the Steam Web API QueryFiles request used for the workshop grid.
+    /// Unlike the HTML browsing page (steamcommunity.com), this stays on the same
+    /// api.steampowered.com host that proved stable for QR login.
+    static func buildWorkshopQueryFilesURL(
+        searchText: String,
+        sort: WorkshopSortOption,
+        category: WorkshopCategoryTag,
+        ageFilter: WorkshopAgeRatingFilter = .defaultFilter,
+        page: Int,
+        accessToken: String,
+        perPage: Int = 30
+    ) -> URL? {
+        let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return nil }
+
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "access_token", value: token),
+            URLQueryItem(name: "appid", value: workshopAppID),
+            URLQueryItem(name: "query_type", value: "\(sort.queryFilesType)"),
+            URLQueryItem(name: "page", value: "\(max(1, page))"),
+            URLQueryItem(name: "numperpage", value: "\(max(1, min(perPage, 100)))"),
+            URLQueryItem(name: "return_short_description", value: "true"),
+            URLQueryItem(name: "match_all_tags", value: "true"),
+            URLQueryItem(name: "cache_max_age_seconds", value: "60")
+        ]
+        if let days = sort.queryFilesDays {
+            items.append(URLQueryItem(name: "days", value: "\(days)"))
+        }
+
+        var tagIndex = 0
+        func appendTag(_ name: String, _ value: String) {
+            items.append(URLQueryItem(name: "\(name)[\(tagIndex)]", value: value))
+            tagIndex += 1
+        }
+        for tag in category.requiredTags {
+            appendTag("requiredtags", tag)
+        }
+
+        let normalizedAge = ageFilter.normalized
+        let selectedAges = normalizedAge.selectedSteamTags
+        let excludedAges = normalizedAge.excludedSteamTags
+        var excludedIndex = 0
+        func appendExcluded(_ value: String) {
+            items.append(URLQueryItem(name: "excludedtags[\(excludedIndex)]", value: value))
+            excludedIndex += 1
+        }
+        if selectedAges.count == 1 {
+            appendTag("requiredtags", selectedAges[0])
+            for ex in excludedAges {
+                appendExcluded(ex)
+            }
+        } else if selectedAges.count == 2 {
+            for ex in excludedAges {
+                appendExcluded(ex)
+            }
+        }
+
+        let cleanSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSearch.isEmpty {
+            items.append(URLQueryItem(name: "search_text", value: cleanSearch))
+        }
+
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "api.steampowered.com"
+        components.path = "/IPublishedFileService/QueryFiles/v1/"
+        components.queryItems = items
+        return components.url
+    }
+
+    static func parseQueryFilesResponse(_ data: Data, tagLabel: String) throws -> [WorkshopCatalogItem] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let preview = String(data: data.prefix(160), encoding: .utf8) ?? ""
+            throw NSError(
+                domain: "SteamWorkshopService",
+                code: 31,
+                userInfo: [NSLocalizedDescriptionKey: "Steam 工坊接口返回了无法解析的数据：\(preview)"]
+            )
+        }
+
+        if let eresult = (root["eresult"] as? NSNumber)?.intValue, eresult != 1 {
+            let message = (root["message"] as? String) ?? ""
+            let suffix = message.isEmpty ? "" : "：\(message)"
+            throw NSError(
+                domain: "SteamWorkshopService",
+                code: 32,
+                userInfo: [NSLocalizedDescriptionKey: "Steam 工坊接口返回错误（EResult \(eresult)）\(suffix)"]
+            )
+        }
+        guard let response = root["response"] as? [String: Any] else {
+            throw NSError(
+                domain: "SteamWorkshopService",
+                code: 33,
+                userInfo: [NSLocalizedDescriptionKey: "Steam 工坊接口响应缺少 response 字段"]
+            )
+        }
+        let details = response["publishedfiledetails"] as? [[String: Any]] ?? []
+        var seen: Set<String> = []
+        var parsed: [WorkshopCatalogItem] = []
+        for detail in details {
+            if let result = (detail["result"] as? NSNumber)?.intValue, result != 1 {
+                continue
+            }
+            if let banned = detail["banned"] as? Bool, banned {
+                continue
+            }
+            let id: String
+            if let text = detail["publishedfileid"] as? String {
+                id = text
+            } else if let number = detail["publishedfileid"] as? NSNumber {
+                id = number.stringValue
+            } else {
+                continue
+            }
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+
+            let rawTitle = (detail["title"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = rawTitle.isEmpty ? "工坊视频壁纸 #\(id)" : decodeHTMLEntities(rawTitle)
+            let previewURL = (detail["preview_url"] as? String) ?? ""
+            parsed.append(WorkshopCatalogItem(
+                id: id,
+                title: title,
+                previewImageURL: previewURL,
+                detailURL: "https://steamcommunity.com/sharedfiles/filedetails/?id=\(id)",
+                tagLabel: tagLabel
+            ))
+        }
+        return parsed
+    }
+
     static func detectExpiredWebSession(html: String, sentWebSession: Bool) -> Bool {
         guard sentWebSession else { return false }
         if html.contains("account_pulldown") {
@@ -1755,6 +1726,126 @@ final class SteamWorkshopService {
         page: Int,
         completion: @escaping (Result<WorkshopCatalogFetchResult, Error>) -> Void
     ) {
+        ensureFreshWebAccessToken(forceRefresh: false) { [weak self] activeSession in
+            guard let self else { return }
+            if let activeSession, !activeSession.accessToken.isEmpty {
+                self.fetchWorkshopCatalogViaQueryAPI(
+                    accessToken: activeSession.accessToken,
+                    searchText: searchText,
+                    sort: sort,
+                    category: category,
+                    ageFilter: ageFilter,
+                    page: page,
+                    allowRefreshRetry: true,
+                    completion: completion
+                )
+            } else {
+                // No usable session: fall back to the public HTML page (the old path).
+                self.fetchWorkshopCatalogViaCommunityHTML(
+                    session: activeSession,
+                    searchText: searchText,
+                    sort: sort,
+                    category: category,
+                    ageFilter: ageFilter,
+                    page: page,
+                    completion: completion
+                )
+            }
+        }
+    }
+
+    private func fetchWorkshopCatalogViaQueryAPI(
+        accessToken: String,
+        searchText: String,
+        sort: WorkshopSortOption,
+        category: WorkshopCategoryTag,
+        ageFilter: WorkshopAgeRatingFilter,
+        page: Int,
+        allowRefreshRetry: Bool,
+        completion: @escaping (Result<WorkshopCatalogFetchResult, Error>) -> Void
+    ) {
+        guard let url = Self.buildWorkshopQueryFilesURL(
+            searchText: searchText,
+            sort: sort,
+            category: category,
+            ageFilter: ageFilter,
+            page: page,
+            accessToken: accessToken
+        ) else {
+            DispatchQueue.main.async {
+                completion(.failure(NSError(domain: "SteamWorkshopService", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法生成工坊查询地址"])))
+            }
+            return
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15.0)
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("MacDynamicWallpaperEngine/1.0", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            if let error {
+                DispatchQueue.main.async { completion(.failure(error)) }
+                return
+            }
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if statusCode == 401 || statusCode == 403 {
+                if allowRefreshRetry, let self {
+                    self.ensureFreshWebAccessToken(forceRefresh: true) { refreshed in
+                        if let refreshed, !refreshed.accessToken.isEmpty {
+                            self.fetchWorkshopCatalogViaQueryAPI(
+                                accessToken: refreshed.accessToken,
+                                searchText: searchText,
+                                sort: sort,
+                                category: category,
+                                ageFilter: ageFilter,
+                                page: page,
+                                allowRefreshRetry: false,
+                                completion: completion
+                            )
+                        } else {
+                            DispatchQueue.main.async {
+                                completion(.success(WorkshopCatalogFetchResult(items: [], webSessionExpired: true)))
+                            }
+                        }
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        completion(.success(WorkshopCatalogFetchResult(items: [], webSessionExpired: true)))
+                    }
+                }
+                return
+            }
+            guard (200..<300).contains(statusCode) else {
+                DispatchQueue.main.async {
+                    completion(.failure(NSError(
+                        domain: "SteamWorkshopService",
+                        code: 34,
+                        userInfo: [NSLocalizedDescriptionKey: "Steam 工坊接口返回 HTTP \(statusCode)"]
+                    )))
+                }
+                return
+            }
+            do {
+                let items = try Self.parseQueryFilesResponse(data ?? Data(), tagLabel: category.displayLabel)
+                DispatchQueue.main.async {
+                    completion(.success(WorkshopCatalogFetchResult(items: items, webSessionExpired: false)))
+                }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }.resume()
+    }
+
+    private func fetchWorkshopCatalogViaCommunityHTML(
+        session: SteamUnifiedSession?,
+        searchText: String,
+        sort: WorkshopSortOption,
+        category: WorkshopCategoryTag,
+        ageFilter: WorkshopAgeRatingFilter,
+        page: Int,
+        completion: @escaping (Result<WorkshopCatalogFetchResult, Error>) -> Void
+    ) {
         guard let url = Self.buildBrowsePageURL(
             searchText: searchText,
             sort: sort,
@@ -1809,9 +1900,7 @@ final class SteamWorkshopService {
             }.resume()
         }
 
-        ensureFreshWebAccessToken(forceRefresh: false) { activeSession in
-            performRequest(with: activeSession, allowRefreshRetry: true)
-        }
+        performRequest(with: session, allowRefreshRetry: true)
     }
 
     func loadPreviewImage(from urlString: String, completion: @escaping (NSImage?) -> Void) {
