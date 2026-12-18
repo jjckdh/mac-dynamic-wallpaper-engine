@@ -593,6 +593,18 @@ final class SteamWorkshopService {
         return false
     }
 
+    /// Parses DepotDownloader's progress lines such as ` 42.50% /path/to/item.mp4`.
+    static func parseDepotDownloaderProgress(from line: String) -> Double? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let percentIndex = trimmed.firstIndex(of: "%") else { return nil }
+        let numberText = trimmed[..<percentIndex].trimmingCharacters(in: .whitespaces)
+        guard let value = Double(numberText), value.isFinite, (0...100).contains(value) else { return nil }
+        let remainder = trimmed[trimmed.index(after: percentIndex)...]
+            .trimmingCharacters(in: .whitespaces)
+        guard remainder.hasPrefix("/") else { return nil }
+        return value
+    }
+
     func hasCachedSteamCredentials(for username: String? = nil) -> Bool {
         if let session = unifiedSession, session.isValid {
             if let explicit = username?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {

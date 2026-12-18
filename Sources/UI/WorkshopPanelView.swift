@@ -24,6 +24,8 @@ final class WorkshopPanelView: NSView {
 
     private let statusSpinner = NSProgressIndicator()
     private let statusLabel = ThemePalette.makeSubtitle("切入本页自动拉取工坊视频壁纸列表；也可在右上角工具菜单按工坊 ID 直接下载。")
+    private let downloadProgressBar = NSProgressIndicator()
+    private let downloadProgressLabel = NSTextField(labelWithString: "0%")
     private let stopBtn = NSButton(title: "停止", target: nil, action: nil)
     private let toggleLogBtn = NSButton(title: "展开日志", target: nil, action: nil)
 
@@ -220,6 +222,23 @@ final class WorkshopPanelView: NSView {
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        downloadProgressBar.translatesAutoresizingMaskIntoConstraints = false
+        downloadProgressBar.style = .bar
+        downloadProgressBar.isIndeterminate = false
+        downloadProgressBar.minValue = 0
+        downloadProgressBar.maxValue = 100
+        downloadProgressBar.doubleValue = 0
+        downloadProgressBar.controlSize = .small
+        downloadProgressBar.isHidden = true
+        downloadProgressBar.setAccessibilityLabel("下载进度")
+        downloadProgressBar.widthAnchor.constraint(equalToConstant: 150).isActive = true
+
+        downloadProgressLabel.translatesAutoresizingMaskIntoConstraints = false
+        downloadProgressLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        downloadProgressLabel.textColor = .secondaryLabelColor
+        downloadProgressLabel.isHidden = true
+        downloadProgressLabel.setContentHuggingPriority(.required, for: .horizontal)
+
         stopBtn.target = self
         stopBtn.action = #selector(handleStopClick)
         stopBtn.isHidden = true
@@ -230,6 +249,7 @@ final class WorkshopPanelView: NSView {
         let bottomBarStack = NSStackView(views: [
             prevPageBtn, pageLabel, nextPageBtn,
             statusSpinner, statusLabel,
+            downloadProgressBar, downloadProgressLabel,
             stopBtn, toggleLogBtn,
         ])
         bottomBarStack.orientation = .horizontal
@@ -363,6 +383,13 @@ final class WorkshopPanelView: NSView {
         self.isBusy = busy
         self.downloadingItemID = busy ? downloadingItemID : nil
         statusLabel.stringValue = text
+        let showsDownloadProgress = busy && downloadingItemID != nil
+        downloadProgressBar.isHidden = !showsDownloadProgress
+        downloadProgressLabel.isHidden = !showsDownloadProgress
+        if showsDownloadProgress {
+            downloadProgressBar.doubleValue = 0
+            downloadProgressLabel.stringValue = "0%"
+        }
         stopBtn.isHidden = !busy
         if busy {
             statusSpinner.startAnimation(nil)
@@ -370,6 +397,12 @@ final class WorkshopPanelView: NSView {
             statusSpinner.stopAnimation(nil)
         }
         rebuildGrid()
+    }
+
+    func updateDownloadProgress(percent: Double) {
+        let clamped = max(0, min(100, percent))
+        downloadProgressBar.doubleValue = clamped
+        downloadProgressLabel.stringValue = String(format: "%.0f%%", clamped)
     }
 
     func setLogExpanded(_ expanded: Bool) {

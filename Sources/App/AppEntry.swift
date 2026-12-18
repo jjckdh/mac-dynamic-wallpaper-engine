@@ -322,6 +322,13 @@ private enum SelfTestRunner {
             !SteamWorkshopService.isAuthenticationErrorOutput("Waiting for user info...\nOK\nDownloading item 3855500527 ...\nERROR! Download item 3855500527 failed (Timeout)"),
             "进入 Downloading item 后的网络超时不应误判为认证失效"
         )
+        try assertTrue(
+            SteamWorkshopService.parseDepotDownloaderProgress(from: "  42.50% /tmp/aurora.mp4") == 42.5
+                && SteamWorkshopService.parseDepotDownloaderProgress(from: "100.00% /tmp/aurora.mp4") == 100
+                && SteamWorkshopService.parseDepotDownloaderProgress(from: "Connecting to Steam3...") == nil
+                && SteamWorkshopService.parseDepotDownloaderProgress(from: "Connection timeout downloading chunk abc") == nil,
+            "DepotDownloader 下载进度行解析异常"
+        )
 
         let loginArgsCached = SteamWorkshopService.buildLoginVerifyArguments(username: "tester_account", password: nil, guardCode: nil)
         try assertTrue(loginArgsCached == ["+@sSteamCmdForcePlatformType", "windows", "+login", "tester_account", "+quit"], "无密码缓存登录参数构建异常")

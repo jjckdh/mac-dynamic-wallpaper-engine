@@ -656,7 +656,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             password: password,
             guardCode: guardCode,
             logHandler: { [weak self] line in
-                self?.controlWindow?.workshopPanel.appendLog(line)
+                guard let self else { return }
+                self.controlWindow?.workshopPanel.appendLog(line)
+                if let percent = SteamWorkshopService.parseDepotDownloaderProgress(from: line) {
+                    self.controlWindow?.workshopPanel.updateDownloadProgress(percent: percent)
+                }
             },
             completion: { [weak self] result in
                 guard let self else { return }
