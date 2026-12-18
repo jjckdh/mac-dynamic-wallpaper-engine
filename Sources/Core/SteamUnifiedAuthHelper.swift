@@ -263,6 +263,27 @@ enum SteamAccountStoreParser {
         return found.map { $0.url }
     }
 
+    static func findAllAccountConfigFiles(extraRoots: [URL] = []) -> [URL] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let roots = extraRoots + [
+            home.appendingPathComponent("Library/Application Support/IsolatedStorage", isDirectory: true),
+            home.appendingPathComponent(".local/share/IsolatedStorage", isDirectory: true),
+            home.appendingPathComponent(".config/.isolatedstorage", isDirectory: true),
+        ]
+        var seen: Set<String> = []
+        var collected: [(url: URL, mtime: Date)] = []
+        for root in roots {
+            for fileURL in findAccountConfigFiles(under: root) {
+                let stdPath = fileURL.standardizedFileURL.path
+                guard seen.insert(stdPath).inserted else { continue }
+                let vals = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey])
+                collected.append((fileURL, vals?.contentModificationDate ?? .distantPast))
+            }
+        }
+        collected.sort { $0.mtime > $1.mtime }
+        return collected.map { $0.url }
+    }
+
     static func decodeJWTPayload(_ jwt: String) -> (steamID: UInt64, exp: Date?)? {
         let parts = jwt.components(separatedBy: ".")
         guard parts.count >= 2 else { return nil }
@@ -551,15 +572,17 @@ final class SteamCMWebTokenClient {
         }
 
         func handleConnectionFailure(_ err: Error) {
-            let shouldRetry: Bool = stateQueue.sync {
-                guard !finished else { return false }
+            let decision: (ignore: Bool, shouldRetry: Bool) = stateQueue.sync {
+                guard !finished else { return (true, false) }
                 finished = true
-                return canRetryNextEndpoint && (index + 1 < endpoints.count)
+                let retry = canRetryNextEndpoint && (index + 1 < endpoints.count)
+                return (false, retry)
             }
+            guard !decision.ignore else { return }
             timeoutItem.cancel()
             task.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
-            if shouldRetry {
+            if decision.shouldRetry {
                 tryConnectEndpoints(endpoints, index: index + 1, steamID: steamID, refreshToken: refreshToken, timeout: timeout, completion: completion)
             } else {
                 completion(.failure(err))

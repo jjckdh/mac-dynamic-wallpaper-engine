@@ -180,6 +180,9 @@ final class SteamWorkshopService {
         try? FileManager.default.removeItem(at: unifiedSessionURL)
         try? FileManager.default.removeItem(at: baseDirectory.appendingPathComponent("workshop_web_session.json"))
         try? FileManager.default.removeItem(at: depotDownloaderHomeDirectory)
+        for accountConfigURL in SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [depotDownloaderHomeDirectory]) {
+            try? FileManager.default.removeItem(at: accountConfigURL)
+        }
         ensureDirectories()
         settings.steamUsername = ""
         settings.lastLoginVerifiedAt = nil
@@ -204,10 +207,7 @@ final class SteamWorkshopService {
     }
 
     private func depotDownloaderEnvironment() -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
-        env["HOME"] = depotDownloaderHomeDirectory.path
-        env["XDG_DATA_HOME"] = depotDownloaderHomeDirectory.path
-        return env
+        ProcessInfo.processInfo.environment
     }
 
     func installDepotDownloader(
@@ -329,12 +329,36 @@ final class SteamWorkshopService {
                 }
 
                 let parseQueue = DispatchQueue(label: "cn.ncu.mdwe.qrparse")
+                let processStartTime = Date()
                 var lineBuffer = ""
                 var collectingQR = false
                 var qrLines: [String] = []
                 var qrDebounceWork: DispatchWorkItem?
                 var detectedAccountName: String?
                 var loginConfirmed = false
+                var terminateScheduled = false
+
+                func scheduleFinishAfterAccountConfigFlush() {
+                    guard !terminateScheduled else { return }
+                    terminateScheduled = true
+                    DispatchQueue.global(qos: .userInitiated).async { [weak proc] in
+                        let deadline = Date().addingTimeInterval(2.0)
+                        while Date() < deadline {
+                            let files = SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [self.depotDownloaderHomeDirectory])
+                            let flushed = files.contains { url in
+                                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                                return mtime >= processStartTime.addingTimeInterval(-1.0)
+                            }
+                            if flushed || proc?.isRunning != true {
+                                break
+                            }
+                            Thread.sleep(forTimeInterval: 0.15)
+                        }
+                        if proc?.isRunning == true {
+                            proc?.terminate()
+                        }
+                    }
+                }
 
                 func flushQRIfReady() {
                     guard !qrLines.isEmpty else { return }
@@ -397,11 +421,26 @@ final class SteamWorkshopService {
                         DispatchQueue.main.async {
                             onStatus("已确认，正在同步登录态...")
                         }
-                        parseQueue.asyncAfter(deadline: .now() + 1.2) { [weak proc] in
-                            if proc?.isRunning == true {
-                                proc?.terminate()
+                        scheduleFinishAfterAccountConfigFlush()
+                    } else if trimmed.hasPrefix("Logging '") {
+                        let afterPrefix = trimmed.dropFirst("Logging '".count)
+                        if let endQuote = afterPrefix.firstIndex(of: "'") {
+                            let acct = String(afterPrefix[..<endQuote])
+                            if !acct.isEmpty && detectedAccountName == nil {
+                                detectedAccountName = acct
                             }
                         }
+                        loginConfirmed = true
+                        DispatchQueue.main.async {
+                            onStatus("已确认，正在同步登录态...")
+                        }
+                        scheduleFinishAfterAccountConfigFlush()
+                    } else if trimmed.contains("Got session token") {
+                        loginConfirmed = true
+                        DispatchQueue.main.async {
+                            onStatus("已确认，正在同步登录态...")
+                        }
+                        scheduleFinishAfterAccountConfigFlush()
                     }
                 }
 
@@ -450,7 +489,7 @@ final class SteamWorkshopService {
                     return
                 }
 
-                let configFiles = SteamAccountStoreParser.findAccountConfigFiles(under: self.depotDownloaderHomeDirectory)
+                let configFiles = SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [self.depotDownloaderHomeDirectory])
                 var tokenPair: (account: String, token: String)?
                 for file in configFiles {
                     if let data = try? Data(contentsOf: file) {
