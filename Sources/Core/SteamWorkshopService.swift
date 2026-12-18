@@ -419,11 +419,7 @@ final class SteamWorkshopService {
             // DepotDownloader still powers workshop downloads. Seed its own
             // account store with this refresh token so `-username ... -remember-password`
             // keeps working without another QR scan.
-            let executablePaths = [
-                self.depotDownloaderDirectory.appendingPathComponent("DepotDownloader").path,
-                "/opt/homebrew/bin/DepotDownloader",
-                "/usr/local/bin/DepotDownloader"
-            ]
+            let executablePaths = self.depotDownloaderExecutablePathCandidates()
             let writtenConfigs = DepotDownloaderAccountStore.persistLoginToken(
                 accountName: auth.accountName,
                 refreshToken: auth.refreshToken,
@@ -487,6 +483,14 @@ final class SteamWorkshopService {
                 saveAndFinish(accessToken: finalAccess, expiresAt: expiresAt, warning: warning)
             }
         }
+    }
+
+    private func depotDownloaderExecutablePathCandidates() -> [String] {
+        [
+            depotDownloaderDirectory.appendingPathComponent("DepotDownloader").path,
+            "/opt/homebrew/bin/DepotDownloader",
+            "/usr/local/bin/DepotDownloader"
+        ]
     }
 
     func ensureFreshWebAccessToken(forceRefresh: Bool = false, completion: @escaping (SteamUnifiedSession?) -> Void) {
@@ -932,6 +936,20 @@ final class SteamWorkshopService {
                 .appendingPathComponent("steamapps/workshop/content/\(Self.workshopAppID)", isDirectory: true)
             try? fm.createDirectory(at: cacheContentRoot, withIntermediateDirectories: true)
 
+            func reseedAccountStore() {
+                guard let session = self.unifiedSession, session.isValid else { return }
+                _ = DepotDownloaderAccountStore.persistLoginToken(
+                    accountName: session.accountName,
+                    refreshToken: session.refreshToken,
+                    executablePaths: self.depotDownloaderExecutablePathCandidates()
+                )
+            }
+
+            // QR login writes account.config once. Rewrite it before every download so that
+            // DepotDownloader always sees the current refresh token (and never falls back to a
+            // password prompt because the store was missing or stale).
+            reseedAccountStore()
+
             DispatchQueue.main.async {
                 logHandler("[启动] 使用扫码登录态（账号: \(cleanUser)）下载工坊物品：\(itemIDs.joined(separator: ", "))")
             }
@@ -939,76 +957,104 @@ final class SteamWorkshopService {
             var foundDirs: [URL] = []
             var collectedTail = ""
             var lastExitCode: Int32 = 0
+            let maxAttempts = 3
 
             for id in itemIDs {
                 let cacheItemDir = cacheContentRoot.appendingPathComponent(id, isDirectory: true)
                 try? fm.createDirectory(at: cacheItemDir, withIntermediateDirectories: true)
 
-                let proc = Process()
-                proc.executableURL = execURL
-                proc.arguments = [
-                    "-app", Self.workshopAppID,
-                    "-pubfile", id,
-                    "-os", "windows",
-                    "-username", cleanUser,
-                    "-remember-password",
-                    "-dir", cacheItemDir.path
-                ]
-                proc.currentDirectoryURL = self.depotDownloaderHomeDirectory
-                proc.environment = self.depotDownloaderEnvironment()
-                proc.standardInput = FileHandle.nullDevice
-
-                let outPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = outPipe
-
-                self.stateQueue.sync {
-                    self.cancelRequested = false
-                    self.activeProcess = proc
-                }
-
-                outPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-                    let lines = chunk.components(separatedBy: .newlines)
-                        .map { SteamAccountStoreParser.stripANSIEscapes($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                    if !lines.isEmpty {
-                        collectedTail = (collectedTail + "\n" + lines.joined(separator: "\n")).suffix(2000).description
+                for attempt in 1...maxAttempts {
+                    if attempt > 1 {
+                        reseedAccountStore()
                         DispatchQueue.main.async {
-                            for line in lines {
-                                logHandler(line)
+                            logHandler("[重试] 下载未完成，正在进行第 \(attempt)/\(maxAttempts) 次尝试（已下载的分块会先校验再复用）...")
+                        }
+                    }
+                    collectedTail = ""
+
+                    let proc = Process()
+                    proc.executableURL = execURL
+                    proc.arguments = [
+                        "-app", Self.workshopAppID,
+                        "-pubfile", id,
+                        "-username", cleanUser,
+                        "-remember-password",
+                        "-validate",
+                        "-max-downloads", "4",
+                        "-dir", cacheItemDir.path
+                    ]
+                    proc.currentDirectoryURL = self.depotDownloaderHomeDirectory
+                    proc.environment = self.depotDownloaderEnvironment()
+                    proc.standardInput = FileHandle.nullDevice
+
+                    let outPipe = Pipe()
+                    proc.standardOutput = outPipe
+                    proc.standardError = outPipe
+
+                    self.stateQueue.sync {
+                        self.cancelRequested = false
+                        self.activeProcess = proc
+                    }
+
+                    outPipe.fileHandleForReading.readabilityHandler = { handle in
+                        let data = handle.availableData
+                        guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+                        let lines = chunk.components(separatedBy: .newlines)
+                            .map { SteamAccountStoreParser.stripANSIEscapes($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        if !lines.isEmpty {
+                            collectedTail = (collectedTail + "\n" + lines.joined(separator: "\n")).suffix(2000).description
+                            let sawChunkTimeout = lines.contains {
+                                $0.contains("Connection timeout downloading chunk")
+                                    || $0.contains("Connection timeout downloading depot manifest")
+                            }
+                            DispatchQueue.main.async {
+                                for line in lines {
+                                    logHandler(line)
+                                }
+                                if sawChunkTimeout {
+                                    logHandler("[网络] Steam 内容服务器响应超时，DepotDownloader 正在自动重试该分块...")
+                                }
                             }
                         }
                     }
-                }
 
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                } catch {
+                    do {
+                        try proc.run()
+                        proc.waitUntilExit()
+                    } catch {
+                        outPipe.fileHandleForReading.readabilityHandler = nil
+                        self.stateQueue.sync { self.activeProcess = nil }
+                        DispatchQueue.main.async { completion(.failure(error)) }
+                        return
+                    }
+
                     outPipe.fileHandleForReading.readabilityHandler = nil
-                    self.stateQueue.sync { self.activeProcess = nil }
-                    DispatchQueue.main.async { completion(.failure(error)) }
-                    return
-                }
+                    lastExitCode = proc.terminationStatus
+                    let wasCancelled = self.stateQueue.sync { () -> Bool in
+                        self.activeProcess = nil
+                        return self.cancelRequested
+                    }
 
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                lastExitCode = proc.terminationStatus
-                let wasCancelled = self.stateQueue.sync { () -> Bool in
-                    self.activeProcess = nil
-                    return self.cancelRequested
-                }
+                    if wasCancelled {
+                        DispatchQueue.main.async { completion(.failure(SteamWorkshopError.downloadCancelled)) }
+                        return
+                    }
 
-                if wasCancelled {
-                    DispatchQueue.main.async { completion(.failure(SteamWorkshopError.downloadCancelled)) }
-                    return
-                }
+                    let dirEntries = (try? fm.contentsOfDirectory(atPath: cacheItemDir.path)) ?? []
+                    let hasProject = dirEntries.contains("project.json")
+                    let hasFiles = dirEntries.contains { $0 != ".DepotDownloader" && $0 != ".DS_Store" }
+                    if lastExitCode == 0 && (hasProject || hasFiles) {
+                        foundDirs.append(cacheItemDir)
+                        break
+                    }
 
-                if fm.fileExists(atPath: cacheItemDir.appendingPathComponent("project.json").path) {
-                    foundDirs.append(cacheItemDir)
-                } else if let contents = try? fm.contentsOfDirectory(atPath: cacheItemDir.path), !contents.isEmpty {
-                    foundDirs.append(cacheItemDir)
+                    let isAuthFailure = Self.isAuthenticationErrorOutput(collectedTail)
+                        && !collectedTail.contains("Enter account password")
+                    if attempt < maxAttempts && !isAuthFailure {
+                        continue
+                    }
+                    break
                 }
             }
 
