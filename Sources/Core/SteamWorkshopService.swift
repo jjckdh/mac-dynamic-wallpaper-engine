@@ -58,6 +58,7 @@ final class SteamWorkshopService {
     private var cancelRequested = false
     private var activeQRProcess: Process?
     private var qrCancelRequested = false
+    private var qrSessionGeneration = 0
     private let injectedDownloadsDirectory: URL?
     private let previewCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
@@ -293,6 +294,7 @@ final class SteamWorkshopService {
     func cancelActiveQRLogin() {
         stateQueue.sync {
             qrCancelRequested = true
+            qrSessionGeneration += 1
             activeQRProcess?.terminate()
         }
     }
@@ -303,15 +305,34 @@ final class SteamWorkshopService {
         logHandler: @escaping (String) -> Void,
         completion: @escaping (Result<SteamUnifiedSession, Error>) -> Void
     ) {
+        let generation: Int = stateQueue.sync {
+            qrCancelRequested = false
+            qrSessionGeneration += 1
+            return qrSessionGeneration
+        }
+
+        func isCurrentGeneration() -> Bool {
+            stateQueue.sync { self.qrSessionGeneration == generation }
+        }
+
         func runQRProcess(execURL: URL) {
+            guard isCurrentGeneration() else { return }
             ensureDirectories()
+            for file in SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [self.depotDownloaderHomeDirectory]) {
+                let data = try? Data(contentsOf: file)
+                let valid = data.map { !$0.isEmpty && !SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: $0).isEmpty } ?? false
+                if !valid {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
             DispatchQueue.main.async {
+                guard isCurrentGeneration() else { return }
                 onStatus("正在向 Steam 请求登录二维码...")
                 logHandler("[扫码] 正在启动统一扫码认证流程...")
             }
 
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
+                guard let self, isCurrentGeneration() else { return }
                 let proc = Process()
                 proc.executableURL = execURL
                 proc.arguments = ["-app", Self.workshopAppID, "-os", "windows", "-manifest-only", "-qr", "-remember-password"]
@@ -324,8 +345,10 @@ final class SteamWorkshopService {
                 proc.standardError = outPipe
 
                 self.stateQueue.sync {
-                    self.qrCancelRequested = false
-                    self.activeQRProcess = proc
+                    if self.qrSessionGeneration == generation {
+                        self.qrCancelRequested = false
+                        self.activeQRProcess = proc
+                    }
                 }
 
                 let parseQueue = DispatchQueue(label: "cn.ncu.mdwe.qrparse")
@@ -342,37 +365,54 @@ final class SteamWorkshopService {
                     guard !terminateScheduled else { return }
                     terminateScheduled = true
                     DispatchQueue.global(qos: .userInitiated).async { [weak proc] in
-                        let deadline = Date().addingTimeInterval(2.0)
+                        let deadline = Date().addingTimeInterval(12.0)
+                        var confirmedValid = false
                         while Date() < deadline {
-                            let files = SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [self.depotDownloaderHomeDirectory])
-                            let flushed = files.contains { url in
-                                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                                return mtime >= processStartTime.addingTimeInterval(-1.0)
-                            }
-                            if flushed || proc?.isRunning != true {
+                            guard isCurrentGeneration() else { return }
+                            if proc?.isRunning != true {
                                 break
                             }
-                            Thread.sleep(forTimeInterval: 0.15)
+                            let files = SteamAccountStoreParser.findAllAccountConfigFiles(extraRoots: [self.depotDownloaderHomeDirectory])
+                            let hasValid = files.contains { url in
+                                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                                guard mtime >= processStartTime.addingTimeInterval(-1.0),
+                                      let data = try? Data(contentsOf: url),
+                                      data.count >= 64 else {
+                                    return false
+                                }
+                                let tokens = SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: data)
+                                return tokens.values.contains { (SteamAccountStoreParser.decodeJWTPayload($0)?.steamID ?? 0) > 0 }
+                            }
+                            if hasValid {
+                                confirmedValid = true
+                                break
+                            }
+                            Thread.sleep(forTimeInterval: 0.4)
                         }
-                        if proc?.isRunning == true {
+                        if confirmedValid {
+                            Thread.sleep(forTimeInterval: 0.5)
+                        }
+                        if isCurrentGeneration(), proc?.isRunning == true {
                             proc?.terminate()
                         }
                     }
                 }
 
                 func flushQRIfReady() {
-                    guard !qrLines.isEmpty else { return }
+                    guard isCurrentGeneration(), !qrLines.isEmpty else { return }
                     let snapshot = qrLines
                     qrLines = []
                     collectingQR = false
                     if let img = SteamAccountStoreParser.renderQRImage(fromUnicodeHalfBlockLines: snapshot) {
                         DispatchQueue.main.async {
+                            guard isCurrentGeneration() else { return }
                             onQRImage(img)
                         }
                     }
                 }
 
                 func processLine(_ rawLine: String) {
+                    guard isCurrentGeneration() else { return }
                     let clean = SteamAccountStoreParser.stripANSIEscapes(rawLine).replacingOccurrences(of: "\r", with: "")
                     let trimmed = clean.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -381,6 +421,7 @@ final class SteamWorkshopService {
                         collectingQR = true
                         qrLines = []
                         DispatchQueue.main.async {
+                            guard isCurrentGeneration() else { return }
                             onStatus("请打开手机 Steam App 扫一扫确认登录")
                         }
                         return
@@ -408,6 +449,7 @@ final class SteamWorkshopService {
 
                     if !trimmed.isEmpty {
                         DispatchQueue.main.async {
+                            guard isCurrentGeneration() else { return }
                             logHandler("[扫码] \(trimmed)")
                         }
                     }
@@ -419,6 +461,7 @@ final class SteamWorkshopService {
                         }
                         loginConfirmed = true
                         DispatchQueue.main.async {
+                            guard isCurrentGeneration() else { return }
                             onStatus("已确认，正在同步登录态...")
                         }
                         scheduleFinishAfterAccountConfigFlush()
@@ -432,12 +475,14 @@ final class SteamWorkshopService {
                         }
                         loginConfirmed = true
                         DispatchQueue.main.async {
+                            guard isCurrentGeneration() else { return }
                             onStatus("已确认，正在同步登录态...")
                         }
                         scheduleFinishAfterAccountConfigFlush()
                     } else if trimmed.contains("Got session token") {
                         loginConfirmed = true
                         DispatchQueue.main.async {
+                            guard isCurrentGeneration() else { return }
                             onStatus("已确认，正在同步登录态...")
                         }
                         scheduleFinishAfterAccountConfigFlush()
@@ -462,7 +507,12 @@ final class SteamWorkshopService {
                     proc.waitUntilExit()
                 } catch {
                     outPipe.fileHandleForReading.readabilityHandler = nil
-                    self.stateQueue.sync { self.activeQRProcess = nil }
+                    self.stateQueue.sync {
+                        if self.activeQRProcess === proc {
+                            self.activeQRProcess = nil
+                        }
+                    }
+                    guard isCurrentGeneration() else { return }
                     DispatchQueue.main.async { completion(.failure(error)) }
                     return
                 }
@@ -478,9 +528,13 @@ final class SteamWorkshopService {
                 }
 
                 let wasCancelled = self.stateQueue.sync { () -> Bool in
-                    self.activeQRProcess = nil
-                    return self.qrCancelRequested
+                    if self.activeQRProcess === proc {
+                        self.activeQRProcess = nil
+                    }
+                    return self.qrCancelRequested || self.qrSessionGeneration != generation
                 }
+
+                guard isCurrentGeneration() else { return }
 
                 if wasCancelled && !loginConfirmed {
                     DispatchQueue.main.async {
@@ -517,28 +571,40 @@ final class SteamWorkshopService {
                 }
 
                 DispatchQueue.main.async {
+                    guard isCurrentGeneration() else { return }
                     onStatus("正在同步创意工坊网页访问令牌...")
                 }
 
                 SteamCMWebTokenClient.generateWebAccessToken(
                     steamID: jwtInfo.steamID,
-                    refreshToken: picked.token
+                    refreshToken: picked.token,
+                    timeout: 10.0
                 ) { [weak self] tokenResult in
-                    guard let self else { return }
+                    guard let self, isCurrentGeneration() else { return }
                     let finalRefresh: String
                     let finalAccess: String
                     let accessExp: Date?
+                    var transientWarning: String? = nil
+
                     switch tokenResult {
                     case .success(let pair):
                         finalAccess = pair.accessToken
                         finalRefresh = (pair.renewedRefreshToken?.isEmpty == false) ? pair.renewedRefreshToken! : picked.token
                         accessExp = SteamAccountStoreParser.decodeJWTPayload(finalAccess)?.exp ?? Date().addingTimeInterval(20 * 3600)
                     case .failure(let err):
-                        DispatchQueue.main.async {
-                            logHandler("[警告] 同步网页令牌失败：\(err.localizedDescription)")
-                            completion(.failure(err))
+                        let nsErr = err as NSError
+                        let explicitInvalidToken = (nsErr.domain == "SteamCMWebTokenClient") && [5, 63, 84, 85].contains(nsErr.code)
+                        if explicitInvalidToken {
+                            DispatchQueue.main.async {
+                                logHandler("[警告] 同步网页令牌失败：\(err.localizedDescription)")
+                                completion(.failure(err))
+                            }
+                            return
                         }
-                        return
+                        finalRefresh = picked.token
+                        finalAccess = ""
+                        accessExp = nil
+                        transientWarning = err.localizedDescription
                     }
 
                     let session = SteamUnifiedSession(
@@ -555,7 +621,11 @@ final class SteamWorkshopService {
                     self.saveSettings()
 
                     DispatchQueue.main.async {
-                        logHandler("[完成] 已通过二维码统一登录 Steam 账号「\(picked.account)」（工坊浏览与下载已同步就绪）。")
+                        if let warn = transientWarning {
+                            logHandler("[提示] 扫码登录已成功，刷新列表时将自动重试同步分级会话（原因：\(warn)）")
+                        } else {
+                            logHandler("[完成] 已通过二维码统一登录 Steam 账号「\(picked.account)」（工坊浏览与下载已同步就绪）。")
+                        }
                         completion(.success(session))
                     }
                 }

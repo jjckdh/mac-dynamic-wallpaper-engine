@@ -458,7 +458,7 @@ final class SteamCMWebTokenClient {
     static func generateWebAccessToken(
         steamID: UInt64,
         refreshToken: String,
-        timeout: TimeInterval = 15.0,
+        timeout: TimeInterval = 10.0,
         completion: @escaping (Result<(accessToken: String, renewedRefreshToken: String?), Error>) -> Void
     ) {
         let cleanToken = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -472,7 +472,7 @@ final class SteamCMWebTokenClient {
         }
 
         fetchCMEndpoints { endpoints in
-            let candidates = Array((endpoints.isEmpty ? Self.fallbackEndpoints : endpoints).prefix(3))
+            let candidates = Array((endpoints.isEmpty ? Self.fallbackEndpoints : endpoints).prefix(4))
             Self.tryConnectEndpoints(
                 candidates,
                 index: 0,
@@ -743,6 +743,8 @@ final class SteamCMWebTokenClient {
 
             var logonBody = Data()
             SteamProtobufCodec.appendUInt32(field: 1, value: 65580, to: &logonBody)
+            SteamProtobufCodec.appendUInt32(field: 3, value: 0, to: &logonBody)
+            SteamProtobufCodec.appendString(field: 6, value: "english", to: &logonBody)
             SteamProtobufCodec.appendInt32(field: 7, value: 16, to: &logonBody)
             SteamProtobufCodec.appendBool(field: 8, value: true, to: &logonBody)
             SteamProtobufCodec.appendString(field: 108, value: refreshToken, to: &logonBody)
