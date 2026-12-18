@@ -1,0 +1,31 @@
+# Build & distribution outputs
+build/
+dist/
+output/
+
+# Copyright registration draft
+docs/软著申请表填写参考.md
+
+# macOS & Python caches
+.DS_Store
+._*
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime configs, Steam credentials & caches (defense in depth)
+workshop_config.json
+settings.json
+catalog.json
+saver_config.json
+config.vdf
+loginusers.vdf
+ssfn*
+steamcmd/
+workshop_cache/
+Steam工坊壁纸/
+
+# Video media files
+*.mp4
+*.mov
+*.m4v

@@ -1,0 +1,715 @@
+import AppKit
+import Foundation
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let resourceMonitor = ResourceMonitor()
+    private let library = WallpaperLibrary()
+    private lazy var powerGovernor = PowerGovernor(
+        policy: library.settings.powerPolicy,
+        resourceMonitor: resourceMonitor
+    )
+    private lazy var windowManager = DesktopWindowManager(
+        initialWallpaper: library.activeWallpaper(),
+        settings: library.settings
+    )
+    private lazy var playlistScheduler = PlaylistScheduler(config: library.settings.playlist)
+    private lazy var workshopService = SteamWorkshopService(baseDirectory: library.baseDirectory)
+    private let systemSaverService = SystemScreenSaverService()
+    private lazy var lockScreenSyncService = LockScreenSyncService(baseDirectory: library.baseDirectory)
+
+    private var controlWindow: ControlWindowController?
+    private var statusBar: StatusBarController?
+    private var telemetryTimer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+
+        let targetDir = workshopService.resolvedDownloadsDirectory()
+        let migratedIDs = library.migrateWorkshopVideos(to: targetDir)
+        for wid in migratedIDs {
+            workshopService.cleanupCachedWorkshopFolder(itemID: wid)
+        }
+
+        windowManager.start()
+        setupStatusBar()
+        setupControlWindow()
+        wireCallbacks()
+
+        powerGovernor.startMonitoring()
+        playlistScheduler.reschedule()
+        if library.settings.screenSaver.autoSyncSystemSaver {
+            syncActiveWallpaperToSystemSaver()
+        }
+
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.refreshTelemetry()
+        }
+        refreshTelemetry()
+        showControlWindow()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showControlWindow()
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        telemetryTimer?.invalidate()
+        powerGovernor.stopMonitoring()
+        playlistScheduler.stop()
+        library.saveSettings()
+        library.saveCatalog()
+    }
+
+    private func setupStatusBar() {
+        statusBar = StatusBarController()
+        statusBar?.onTogglePause = { [weak self] in self?.toggleManualPause() }
+        statusBar?.onNextWallpaper = { [weak self] in self?.advanceToNextWallpaper() }
+        statusBar?.onOpenSystemSaverSettings = { [weak self] in self?.systemSaverService.openSystemScreenSaverSettings() }
+        statusBar?.onSyncLockScreenNow = { [weak self] in self?.syncCurrentWallpaperToLockScreen(showAlert: true) }
+        statusBar?.onToggleEcoMode = { [weak self] in self?.toggleEcoPreset() }
+        statusBar?.onOpenControlWindow = { [weak self] in self?.showControlWindow() }
+        statusBar?.onQuit = { NSApp.terminate(nil) }
+    }
+
+    private func setupControlWindow() {
+        let controller = ControlWindowController()
+        controlWindow = controller
+
+        let active = library.activeWallpaper()
+        controller.galleryPanel.reload(items: library.items, activeID: active.id)
+        controller.performancePanel.applyPolicy(library.settings.powerPolicy)
+        controller.playbackPanel.updateValues(shader: active.shaderParams, settings: library.settings)
+        controller.playbackPanel.updateSystemSaverStatus(installed: systemSaverService.isPluginInstalled())
+        refreshWorkshopEnvironmentUI()
+    }
+
+    private func wireCallbacks() {
+        powerGovernor.onPolicyChanged = { [weak self] eval, _ in
+            guard let self else { return }
+            self.windowManager.applyGovernorState(
+                effectiveFPS: eval.effectiveFPS,
+                paused: eval.state.isPaused
+            )
+            self.refreshTelemetry()
+        }
+
+        playlistScheduler.onAdvanceRequested = { [weak self] _ in
+            self?.advanceToNextWallpaper()
+        }
+
+        controlWindow?.onTogglePause = { [weak self] in
+            self?.toggleManualPause()
+        }
+        controlWindow?.onTabChanged = { [weak self] tab in
+            if tab == .workshop {
+                self?.controlWindow?.workshopPanel.loadInitialCatalogIfNeeded()
+            }
+        }
+
+        controlWindow?.galleryPanel.onSelectWallpaper = { [weak self] item in
+            self?.activateWallpaper(item)
+        }
+        controlWindow?.galleryPanel.onToggleFavorite = { [weak self] item in
+            guard let self else { return }
+            self.library.toggleFavorite(id: item.id)
+            self.controlWindow?.galleryPanel.reload(items: self.library.items, activeID: self.library.activeWallpaper().id)
+        }
+        controlWindow?.galleryPanel.onDeleteWallpaper = { [weak self] item in
+            guard let self else { return }
+            if self.library.removeWallpaper(id: item.id) {
+                let current = self.library.activeWallpaper()
+                self.windowManager.applyWallpaper(current)
+                self.controlWindow?.galleryPanel.reload(items: self.library.items, activeID: current.id)
+                self.controlWindow?.playbackPanel.updateValues(shader: current.shaderParams, settings: self.library.settings)
+                self.refreshWorkshopDownloadedState()
+                self.refreshTelemetry()
+            }
+        }
+        controlWindow?.galleryPanel.onImportVideoURLs = { [weak self] urls in
+            self?.handleVideoImports(urls)
+        }
+        controlWindow?.galleryPanel.onGenerateSampleVideo = { [weak self] in
+            self?.generateAndImportSampleVideo()
+        }
+
+        controlWindow?.performancePanel.onPolicyUpdated = { [weak self] newPolicy in
+            guard let self else { return }
+            self.library.settings.powerPolicy = newPolicy
+            self.library.saveSettings()
+            self.powerGovernor.updatePolicy(newPolicy)
+            let eval = self.powerGovernor.latestEvaluation().evaluation
+            self.windowManager.updateSettings(
+                self.library.settings,
+                effectiveFPS: eval.effectiveFPS,
+                paused: eval.state.isPaused
+            )
+            self.refreshTelemetry()
+        }
+        controlWindow?.performancePanel.onTrimMemory = { [weak self] in
+            self?.windowManager.trimCaches()
+            self?.refreshTelemetry()
+        }
+
+        controlWindow?.playbackPanel.onShaderParamsChanged = { [weak self] newParams in
+            guard let self else { return }
+            let active = self.library.activeWallpaper()
+            self.library.updateShaderParams(id: active.id, params: newParams)
+            self.windowManager.updateShaderParams(newParams)
+        }
+        controlWindow?.playbackPanel.onSettingsChanged = { [weak self] newSettings in
+            guard let self else { return }
+            self.library.settings = newSettings
+            self.library.saveSettings()
+            self.playlistScheduler.updateConfig(newSettings.playlist)
+            let eval = self.powerGovernor.latestEvaluation().evaluation
+            self.windowManager.updateSettings(
+                newSettings,
+                effectiveFPS: eval.effectiveFPS,
+                paused: eval.state.isPaused
+            )
+            if newSettings.screenSaver.autoSyncSystemSaver {
+                self.syncActiveWallpaperToSystemSaver()
+            }
+        }
+        controlWindow?.playbackPanel.onNextWallpaper = { [weak self] in
+            self?.advanceToNextWallpaper()
+        }
+        controlWindow?.playbackPanel.onInstallSystemSaver = { [weak self] in
+            self?.installOrUpdateSystemSaver()
+        }
+        controlWindow?.playbackPanel.onOpenSystemSaverSettings = { [weak self] in
+            self?.systemSaverService.openSystemScreenSaverSettings()
+        }
+        controlWindow?.playbackPanel.onSyncLockScreenNow = { [weak self] in
+            self?.syncCurrentWallpaperToLockScreen(showAlert: true)
+        }
+
+        controlWindow?.workshopPanel.onQueryCatalog = { [weak self] search, sort, category, page in
+            self?.fetchNativeWorkshopCatalog(search: search, sort: sort, category: category, page: page)
+        }
+        controlWindow?.workshopPanel.onRequestPreviewImage = { [weak self] urlString, completion in
+            self?.workshopService.loadPreviewImage(from: urlString, completion: completion)
+        }
+        controlWindow?.workshopPanel.onDownloadWorkshopItems = { [weak self] items in
+            guard let self, let first = items.first else { return }
+            if let existing = self.library.findWallpaper(workshopItemID: first.id, title: first.title) {
+                self.activateWallpaper(existing)
+                self.controlWindow?.workshopPanel.setStatus("已切换到已下载壁纸：\(existing.title)", busy: false)
+                return
+            }
+            let ids = items.map { $0.id }
+            let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            if savedUser.isEmpty {
+                self.controlWindow?.workshopPanel.presentSteamLoginSheet(pendingItemIDs: ids)
+            } else {
+                self.startWorkshopDownload(itemIDs: ids, downloadingItemID: first.id, username: savedUser, password: nil, guardCode: nil)
+            }
+        }
+        controlWindow?.workshopPanel.onDownloadRawWorkshopIDs = { [weak self] ids in
+            guard let self else { return }
+            let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            if savedUser.isEmpty {
+                self.controlWindow?.workshopPanel.presentSteamLoginSheet(pendingItemIDs: ids)
+            } else {
+                self.startWorkshopDownload(itemIDs: ids, downloadingItemID: ids.first, username: savedUser, password: nil, guardCode: nil)
+            }
+        }
+        controlWindow?.workshopPanel.onOpenExternalWorkshop = { [weak self] in
+            self?.workshopService.openWorkshopInBrowser()
+        }
+        controlWindow?.workshopPanel.onLoginSteamAccount = { [weak self] user, pass, guardCode, pendingIDs in
+            self?.handleWorkshopLogin(username: user, password: pass, guardCode: guardCode, pendingItemIDs: pendingIDs)
+        }
+        controlWindow?.workshopPanel.onInstallSteamCmd = { [weak self] in
+            self?.installOfficialSteamCmd()
+        }
+        controlWindow?.workshopPanel.onPickCustomSteamCmd = { [weak self] url in
+            guard let self else { return }
+            self.workshopService.settings.customSteamCmdPath = url.path
+            self.workshopService.saveSettings()
+            self.refreshWorkshopEnvironmentUI()
+            self.controlWindow?.workshopPanel.appendLog("[配置] 已指定自定义 SteamCMD 路径：\(url.path)")
+        }
+        controlWindow?.workshopPanel.onCancelDownload = { [weak self] in
+            self?.workshopService.cancelActiveDownload()
+            self?.controlWindow?.workshopPanel.appendLog("[操作] 正在尝试停止 SteamCMD 进程...")
+        }
+        controlWindow?.workshopPanel.onScanLocal431960 = { [weak self] in
+            self?.scanDefaultLocalWorkshop431960()
+        }
+        controlWindow?.workshopPanel.onChooseWorkshopFolders = { [weak self] urls in
+            self?.handleWorkshopFolderImports(urls, showAlert: true)
+        }
+        controlWindow?.workshopPanel.onOpenDownloadsFolder = { [weak self] in
+            self?.workshopService.openDownloadsDirectoryInFinder()
+        }
+        controlWindow?.workshopPanel.onChooseDownloadsFolder = { [weak self] url in
+            guard let self else { return }
+            self.workshopService.settings.customDownloadDirectory = url.path
+            self.workshopService.saveSettings()
+            let migratedIDs = self.library.migrateWorkshopVideos(to: url)
+            for wid in migratedIDs {
+                self.workshopService.cleanupCachedWorkshopFolder(itemID: wid)
+            }
+            self.refreshWorkshopEnvironmentUI()
+            self.controlWindow?.workshopPanel.setStatus("已设置工坊下载目录，新下载壁纸将保存至此目录。", busy: false)
+            self.controlWindow?.workshopPanel.appendLog("[配置] 工坊壁纸下载目录已更新：\(url.path)（迁移 \(migratedIDs.count) 项）")
+        }
+    }
+
+    private func showControlWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        controlWindow?.showWindow(nil)
+        controlWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func activateWallpaper(_ item: WallpaperItem) {
+        library.setActiveWallpaper(id: item.id)
+        let latest = library.activeWallpaper()
+        windowManager.applyWallpaper(latest)
+        controlWindow?.galleryPanel.reload(items: library.items, activeID: latest.id)
+        controlWindow?.playbackPanel.updateValues(shader: latest.shaderParams, settings: library.settings)
+        if library.settings.screenSaver.autoSyncSystemSaver {
+            syncActiveWallpaperToSystemSaver()
+        }
+        if library.settings.screenSaver.syncLockScreenStill {
+            syncCurrentWallpaperToLockScreen(showAlert: false)
+        }
+        refreshTelemetry()
+    }
+
+    private func syncActiveWallpaperToSystemSaver() {
+        let item = library.activeWallpaper()
+        let settings = library.settings
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            _ = try? self?.systemSaverService.syncActiveWallpaper(item: item, settings: settings)
+        }
+    }
+
+    private func installOrUpdateSystemSaver() {
+        do {
+            let installedURL = try systemSaverService.installOrUpdatePlugin()
+            _ = try systemSaverService.syncActiveWallpaper(item: library.activeWallpaper(), settings: library.settings)
+            controlWindow?.playbackPanel.updateSystemSaverStatus(installed: true)
+
+            let alert = NSAlert()
+            alert.messageText = "系统原生屏保插件安装成功"
+            alert.informativeText = "已将 MacDynamicWallpaper.saver 安装至：\(installedURL.path)，并已同步当前壁纸。\n\n请在「系统设置 → 屏幕保护程序」的最下方选择「MacDynamicWallpaper」，锁屏时即可播放动态画面。"
+            alert.addButton(withTitle: "打开系统屏保设置")
+            alert.addButton(withTitle: "知道了")
+            alert.alertStyle = .informational
+            let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+                if response == .alertFirstButtonReturn {
+                    self?.systemSaverService.openSystemScreenSaverSettings()
+                }
+            }
+            if let win = controlWindow?.window, win.isVisible {
+                alert.beginSheetModal(for: win, completionHandler: handleChoice)
+            } else {
+                handleChoice(alert.runModal())
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "系统屏保插件安装失败"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            if let win = controlWindow?.window, win.isVisible {
+                alert.beginSheetModal(for: win)
+            } else {
+                alert.runModal()
+            }
+        }
+    }
+
+    private func syncCurrentWallpaperToLockScreen(showAlert: Bool) {
+        let item = library.activeWallpaper()
+        let fillMode = library.settings.playback.fillMode
+        lockScreenSyncService.syncToSystemLockScreen(item: item, fillMode: fillMode) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                if showAlert {
+                    let alert = NSAlert()
+                    alert.messageText = "系统锁屏静帧已同步"
+                    alert.informativeText = "已将「\(item.title)」的高清静帧同步到系统锁屏与底层墙纸，按下 Control + Command + Q 锁屏即可看到与当前动态桌面一致的视觉画面。"
+                    alert.alertStyle = .informational
+                    if let win = self.controlWindow?.window, win.isVisible {
+                        alert.beginSheetModal(for: win)
+                    } else {
+                        alert.runModal()
+                    }
+                }
+            case .failure(let error):
+                if showAlert {
+                    let alert = NSAlert()
+                    alert.messageText = "锁屏静帧同步失败"
+                    alert.informativeText = error.localizedDescription
+                    alert.alertStyle = .warning
+                    if let win = self.controlWindow?.window, win.isVisible {
+                        alert.beginSheetModal(for: win)
+                    } else {
+                        alert.runModal()
+                    }
+                }
+            }
+        }
+    }
+
+    private func toggleManualPause() {
+        powerGovernor.setManualPaused(!powerGovernor.isManualPaused())
+        refreshTelemetry()
+    }
+
+    private func toggleEcoPreset() {
+        var policy = library.settings.powerPolicy
+        let alreadyEco = policy.targetFPS <= 15 && policy.resolutionScale <= 0.55
+        if alreadyEco {
+            policy.targetFPS = 30
+            policy.resolutionScale = 0.75
+        } else {
+            policy.targetFPS = 15
+            policy.resolutionScale = 0.50
+        }
+        library.settings.powerPolicy = policy
+        library.saveSettings()
+        powerGovernor.updatePolicy(policy)
+        let eval = powerGovernor.latestEvaluation().evaluation
+        windowManager.updateSettings(library.settings, effectiveFPS: eval.effectiveFPS, paused: eval.state.isPaused)
+        controlWindow?.performancePanel.applyPolicy(policy)
+        refreshTelemetry()
+    }
+
+    private func advanceToNextWallpaper() {
+        let current = library.activeWallpaper()
+        guard let nextID = playlistScheduler.selectNextID(
+            items: library.items,
+            currentID: current.id,
+            shuffle: library.settings.playlist.shuffle
+        ),
+        let nextItem = library.items.first(where: { $0.id == nextID }) else {
+            return
+        }
+        activateWallpaper(nextItem)
+    }
+
+    private func handleVideoImports(_ urls: [URL]) {
+        var dirURLs: [URL] = []
+        var fileURLs: [URL] = []
+        let fm = FileManager.default
+        for url in urls {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                dirURLs.append(url)
+            } else {
+                fileURLs.append(url)
+            }
+        }
+
+        if !dirURLs.isEmpty {
+            handleWorkshopFolderImports(dirURLs, showAlert: fileURLs.isEmpty)
+        }
+
+        var lastImported: WallpaperItem?
+        var errors: [String] = []
+        for url in fileURLs {
+            do {
+                lastImported = try library.importVideo(from: url)
+            } catch {
+                errors.append(error.localizedDescription)
+            }
+        }
+        if let imported = lastImported {
+            activateWallpaper(imported)
+        }
+        if let firstErr = errors.first, lastImported == nil && dirURLs.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "视频导入提示"
+            alert.informativeText = firstErr
+            alert.runModal()
+        }
+    }
+
+    private func refreshWorkshopEnvironmentUI() {
+        let ready = workshopService.resolveSteamCmdExecutable() != nil
+        let cachedLogin = workshopService.hasCachedSteamCredentials()
+        controlWindow?.workshopPanel.updateAccountStatus(
+            username: workshopService.settings.steamUsername,
+            steamCmdReady: ready,
+            hasCachedLogin: cachedLogin
+        )
+        controlWindow?.workshopPanel.updateDownloadDirectoryDisplay(workshopService.resolvedDownloadsDirectory())
+    }
+
+    private func installOfficialSteamCmd() {
+        controlWindow?.workshopPanel.setStatus("正在下载并安装官方 SteamCMD 组件...", busy: true)
+        workshopService.installOfficialSteamCMD(
+            logHandler: { [weak self] line in
+                self?.controlWindow?.workshopPanel.appendLog(line)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.refreshWorkshopEnvironmentUI()
+                switch result {
+                case .success(let path):
+                    self.controlWindow?.workshopPanel.setStatus("官方 SteamCMD 已安装就绪（\(path.lastPathComponent)）。", busy: false)
+                case .failure(let error):
+                    self.controlWindow?.workshopPanel.setStatus("官方 SteamCMD 安装失败：\(error.localizedDescription)", busy: false)
+                    let alert = NSAlert()
+                    alert.messageText = "官方 SteamCMD 安装失败"
+                    alert.informativeText = error.localizedDescription
+                    alert.alertStyle = .warning
+                    if let win = self.controlWindow?.window, win.isVisible {
+                        alert.beginSheetModal(for: win)
+                    } else {
+                        alert.runModal()
+                    }
+                }
+            }
+        )
+    }
+
+    private func handleWorkshopLogin(username: String, password: String, guardCode: String, pendingItemIDs: [String]) {
+        if !pendingItemIDs.isEmpty {
+            startWorkshopDownload(
+                itemIDs: pendingItemIDs,
+                downloadingItemID: pendingItemIDs.first,
+                username: username,
+                password: password,
+                guardCode: guardCode
+            )
+            return
+        }
+
+        controlWindow?.workshopPanel.setStatus("正在登录并验证 Steam 账号凭证...", busy: true)
+        workshopService.verifyAndCacheLogin(
+            username: username,
+            password: password,
+            guardCode: guardCode,
+            logHandler: { [weak self] line in
+                self?.controlWindow?.workshopPanel.appendLog(line)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.refreshWorkshopEnvironmentUI()
+                switch result {
+                case .success:
+                    self.controlWindow?.workshopPanel.setStatus("Steam 账号「\(username)」已登录并缓存本地凭证，后续点击壁纸将免密直接下载。", busy: false)
+                case .failure(let error):
+                    self.controlWindow?.workshopPanel.setStatus("Steam 登录未通过：\(error.localizedDescription)", busy: false)
+                    let alert = NSAlert()
+                    alert.messageText = "Steam 账号登录未完成"
+                    alert.informativeText = error.localizedDescription
+                    alert.alertStyle = .warning
+                    if let win = self.controlWindow?.window, win.isVisible {
+                        alert.beginSheetModal(for: win)
+                    } else {
+                        alert.runModal()
+                    }
+                }
+            }
+        )
+    }
+
+    private var currentWorkshopCatalog: [WorkshopCatalogItem] = []
+
+    private func refreshWorkshopDownloadedState(emptyMessage: String? = nil) {
+        let ids = Set(library.items.compactMap { $0.workshopItemID })
+        let titles = Set(library.items.map { $0.title })
+        controlWindow?.workshopPanel.updateCatalog(
+            currentWorkshopCatalog,
+            downloadedIDs: ids,
+            downloadedTitles: titles,
+            emptyMessage: emptyMessage
+        )
+    }
+
+    private func fetchNativeWorkshopCatalog(search: String, sort: WorkshopSortOption, category: WorkshopCategoryTag, page: Int) {
+        controlWindow?.workshopPanel.setStatus("正在从 Steam 创意工坊拉取第 \(page) 页（\(category.displayLabel)）...", busy: true)
+        workshopService.fetchWorkshopCatalog(searchText: search, sort: sort, category: category, page: page) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let items):
+                self.currentWorkshopCatalog = items
+                let msg = items.isEmpty ? "当前筛选第 \(page) 页未匹配到创意工坊条目。" : nil
+                self.refreshWorkshopDownloadedState(emptyMessage: msg)
+                self.controlWindow?.workshopPanel.setStatus("已加载「\(category.displayLabel)」第 \(page) 页共 \(items.count) 张壁纸。", busy: false)
+            case .failure(let error):
+                self.currentWorkshopCatalog = []
+                self.refreshWorkshopDownloadedState(emptyMessage: "拉取工坊列表失败：\(error.localizedDescription)\n可点右上角「工具/导入 → 按工坊链接/ID 下载」或选择本地 431960 文件夹。")
+                self.controlWindow?.workshopPanel.setStatus("工坊列表拉取失败：\(error.localizedDescription)", busy: false)
+            }
+        }
+    }
+
+    private func startWorkshopDownload(itemIDs: [String], downloadingItemID: String?, username: String, password: String?, guardCode: String?) {
+        controlWindow?.workshopPanel.setStatus("正在通过官方 SteamCMD 下载工坊物品（\(itemIDs.joined(separator: ", "))）...", busy: true, downloadingItemID: downloadingItemID)
+        workshopService.ensureReadyAndDownload(
+            itemIDs: itemIDs,
+            username: username,
+            password: password,
+            guardCode: guardCode,
+            logHandler: { [weak self] line in
+                self?.controlWindow?.workshopPanel.appendLog(line)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.refreshWorkshopEnvironmentUI()
+                switch result {
+                case .success(let dirs):
+                    self.controlWindow?.workshopPanel.appendLog("[完成] 获取到 \(dirs.count) 个工坊物品目录，正在解析 project.json 导入...")
+                    self.controlWindow?.workshopPanel.setStatus("下载完成，正在导入并设为当前壁纸...", busy: false)
+                    self.handleWorkshopFolderImports(dirs, showAlert: true)
+                case .failure(let error):
+                    self.controlWindow?.workshopPanel.setStatus("下载失败：\(error.localizedDescription)", busy: false)
+                    self.controlWindow?.workshopPanel.appendLog("[失败] \(error.localizedDescription)")
+                    let isAuthError: Bool = {
+                        if case SteamWorkshopError.authenticationRequired = error { return true }
+                        if case SteamWorkshopError.emptyUsername = error { return true }
+                        return false
+                    }()
+                    let alert = NSAlert()
+                    alert.informativeText = error.localizedDescription
+                    alert.alertStyle = .warning
+                    let handleChoice: (NSApplication.ModalResponse) -> Void
+                    if isAuthError {
+                        alert.messageText = "Steam 登录凭证需要验证"
+                        alert.addButton(withTitle: "打开 Steam 登录重验")
+                        alert.addButton(withTitle: "关闭")
+                        handleChoice = { [weak self] resp in
+                            if resp == .alertFirstButtonReturn {
+                                self?.controlWindow?.workshopPanel.presentSteamLoginSheet(pendingItemIDs: itemIDs)
+                            }
+                        }
+                    } else {
+                        alert.messageText = "Steam 创意工坊下载未完成"
+                        alert.addButton(withTitle: "重试下载")
+                        alert.addButton(withTitle: "切换/重登账号")
+                        alert.addButton(withTitle: "关闭")
+                        handleChoice = { [weak self] resp in
+                            guard let self else { return }
+                            if resp == .alertFirstButtonReturn {
+                                let retryUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let fallbackUser = retryUser.isEmpty ? username : retryUser
+                                self.startWorkshopDownload(
+                                    itemIDs: itemIDs,
+                                    downloadingItemID: downloadingItemID,
+                                    username: fallbackUser,
+                                    password: nil,
+                                    guardCode: nil
+                                )
+                            } else if resp == .alertSecondButtonReturn {
+                                self.controlWindow?.workshopPanel.presentSteamLoginSheet(pendingItemIDs: itemIDs)
+                            }
+                        }
+                    }
+                    if let win = self.controlWindow?.window, win.isVisible {
+                        alert.beginSheetModal(for: win, completionHandler: handleChoice)
+                    } else {
+                        handleChoice(alert.runModal())
+                    }
+                }
+            }
+        )
+    }
+
+    private func scanDefaultLocalWorkshop431960() {
+        let localDir = workshopService.defaultLocalWorkshopDirectory()
+        let cacheDir = workshopService.workshopCacheDirectory.appendingPathComponent("steamapps/workshop/content/\(SteamWorkshopService.workshopAppID)", isDirectory: true)
+        var scanTargets: [URL] = []
+        if FileManager.default.fileExists(atPath: cacheDir.path) {
+            scanTargets.append(cacheDir)
+        }
+        if FileManager.default.fileExists(atPath: localDir.path) {
+            scanTargets.append(localDir)
+        }
+        guard !scanTargets.isEmpty else {
+            let msg = "未在本地发现已下载的 431960 目录，请先使用上方 SteamCMD 下载，或点击“选择工坊文件夹...”手动导入。"
+            controlWindow?.workshopPanel.appendLog("[提示] \(msg)")
+            let alert = NSAlert()
+            alert.messageText = "未找到本地 431960 工坊目录"
+            alert.informativeText = msg
+            if let win = controlWindow?.window, win.isVisible {
+                alert.beginSheetModal(for: win)
+            } else {
+                alert.runModal()
+            }
+            return
+        }
+        handleWorkshopFolderImports(scanTargets, showAlert: true)
+    }
+
+    private func handleWorkshopFolderImports(_ urls: [URL], showAlert: Bool) {
+        let report = workshopService.scanAndImportWorkshopFolders(urls: urls, into: library)
+        controlWindow?.workshopPanel.appendLog("[导入] \(report.summaryText)")
+        controlWindow?.workshopPanel.setStatus(report.summaryText, busy: false)
+        refreshWorkshopDownloadedState()
+        if let firstImported = report.importedItems.first {
+            activateWallpaper(firstImported)
+        } else {
+            controlWindow?.galleryPanel.reload(items: library.items, activeID: library.activeWallpaper().id)
+        }
+        if showAlert {
+            let alert = NSAlert()
+            alert.messageText = "创意工坊壁纸包导入完成"
+            alert.informativeText = report.summaryText
+            alert.alertStyle = .informational
+            if let win = controlWindow?.window, win.isVisible {
+                alert.beginSheetModal(for: win)
+            } else {
+                alert.runModal()
+            }
+        }
+    }
+
+    private func generateAndImportSampleVideo() {
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("aurora_demo_loop.mp4")
+        do {
+            try SampleVideoGenerator.generateAuroraLoop(to: tmpURL, durationSeconds: 3.0, fps: 24)
+            let item = try library.importVideo(from: tmpURL, customTitle: "极光循环演示视频 (720p)")
+            try? FileManager.default.removeItem(at: tmpURL)
+            activateWallpaper(item)
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+            let alert = NSAlert()
+            alert.messageText = "生成示例视频失败"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
+    private func refreshTelemetry() {
+        let mem = resourceMonitor.memoryFootprintMB()
+        let cpu = resourceMonitor.sampleCpuPercent()
+        resourceMonitor.recordSample(memoryMB: mem.physFootprintMB, cpuPercent: cpu)
+
+        let pwr = resourceMonitor.powerSourceStatus()
+        let gov = powerGovernor.latestEvaluation()
+        let active = library.activeWallpaper()
+
+        let snap = TelemetrySnapshot(
+            memoryMB: mem.physFootprintMB,
+            residentMB: mem.residentMB,
+            cpuPercent: cpu,
+            effectiveFPS: gov.evaluation.effectiveFPS,
+            screenCount: windowManager.screenCount(),
+            governorState: gov.evaluation.state,
+            stateReason: gov.evaluation.reason,
+            activeWallpaperTitle: active.title,
+            activeRendererKind: active.kind.displayLabel,
+            onBattery: pwr.onBattery,
+            lowPowerMode: pwr.lowPowerMode,
+            occlusionRatio: gov.occlusionRatio,
+            timestamp: Date()
+        )
+
+        let ecoActive = library.settings.powerPolicy.targetFPS <= 15 && library.settings.powerPolicy.resolutionScale <= 0.55
+        controlWindow?.updateFooterTelemetry(snap, manualPaused: powerGovernor.isManualPaused())
+        controlWindow?.performancePanel.updateTelemetry(snap, samples: resourceMonitor.historySamples())
+        statusBar?.updateTelemetry(snap, manualPaused: powerGovernor.isManualPaused(), ecoActive: ecoActive)
+    }
+}
