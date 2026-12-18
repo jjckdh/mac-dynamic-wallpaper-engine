@@ -19,7 +19,7 @@ APP_NAME = "Mac动态壁纸引擎.app"
 EXEC_NAME = "MacDynamicWallpaperEngine"
 SAVER_NAME = "MacDynamicWallpaper.saver"
 SAVER_EXEC = "MacDynamicWallpaperSaver"
-BUNDLE_TITLE = "基于Swift与Metal的macOS低功耗动态桌面渲染引擎系统"
+BUNDLE_TITLE = "Mac动态壁纸引擎"
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:

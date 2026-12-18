@@ -9,8 +9,8 @@
   - 支持拖入或导入本地 `.mp4` / `.mov` / `.m4v` 视频（含 4K），调用 **VideoToolbox** 硬件解码循环播放，并通过 SHA-256 指纹自动去重。
   - 着色器与视频渲染器互斥切换，切回着色器时立即销毁视频播放与缓冲管线。
 - **原生 Steam 创意工坊商店（AppID 431960）**
-  - 通过原生 `URLSession` 拉取创意工坊公开列表并以原生卡片网格渲染，支持关键词搜索、排序与分类筛选、分页及封面异步缓存。
-  - 支持内置 Steam 登录弹窗并调用 Valve 官方 `steamcmd` 下载 431960 视频壁纸包，自动解析 `project.json` 导入并跳过非原生视频类型（如 Scene/Web）。
+  - 通过原生 `URLSession` 拉取创意工坊列表并以原生卡片网格渲染，支持关键词搜索、排序与分类筛选、分页、封面异步缓存，以及与官方一致的三档**年龄分级**筛选（`大众级` / `家长指导级` / `成人级`）。
+  - 支持 **Steam 手机 App 一次扫码统一登录**（基于官方开源 `DepotDownloader` 与 Steam CM WebSocket 访问令牌自动续期），同时打通分级浏览与工坊壁纸下载；自动解析 `project.json` 导入并跳过非原生视频类型（如 Scene/Web）。
 - **低功耗调度与实时监控**
   - 窗口遮挡自动暂停（0% GPU 占用）、锁屏/显示器休眠暂停释放纹理、电池或系统低电量模式自动降帧至 15 FPS。
   - 支持渲染目标帧率（15/24/30/60 FPS）、分辨率倍率（0.50x/0.75x/1.00x）及视频前向缓冲时长限制。
@@ -21,8 +21,8 @@
 
 ## Steam 账号与隐私说明
 
-- 所有运行期配置与 SteamCMD 登录凭证均仅保存在用户本机目录 `~/Library/Application Support/MacDynamicWallpaperEngine/`（包括 `workshop_config.json` 与 `steamcmd/config/config.vdf`）或系统 Steam 目录的 `config.vdf` 中。
-- Steam 登录密码仅在内存中直接传递给 Valve 官方 `steamcmd` 进程进行验证，**绝不写盘保存**。
+- 所有运行期配置与 Steam 登录凭证均仅保存在用户本机目录 `~/Library/Application Support/MacDynamicWallpaperEngine/`（包括 `workshop_config.json`、`steam_auth_session.json`（`0600` 权限）及 `depotdownloader_home/`（`0700` 权限））。
+- 扫码登录全程通过官方 Steam 手机 App 确认并保存本地凭证，绝不向第三方或代码仓库上传密码、Cookie 或 Token；在软件右上角点击账号按钮可随时切换账号或退出并彻底清理本地凭证。
 - 本仓库仅包含源代码、构建与工具脚本及操作手册模板，不包含任何开发者个人账号信息、登录缓存或已下载壁纸媒体文件。
 
 ## 环境要求与本地构建

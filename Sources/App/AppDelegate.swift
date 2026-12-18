@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controlWindow: ControlWindowController?
     private var statusBar: StatusBarController?
     private var telemetryTimer: Timer?
+    private var steamQRLoginController: SteamQRLoginWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -189,8 +190,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.syncCurrentWallpaperToLockScreen(showAlert: true)
         }
 
-        controlWindow?.workshopPanel.onQueryCatalog = { [weak self] search, sort, category, page in
-            self?.fetchNativeWorkshopCatalog(search: search, sort: sort, category: category, page: page)
+        controlWindow?.workshopPanel.onQueryCatalog = { [weak self] search, sort, category, ageFilter, page in
+            self?.fetchNativeWorkshopCatalog(search: search, sort: sort, category: category, ageFilter: ageFilter, page: page)
+        }
+        controlWindow?.workshopPanel.onAgeFilterChanged = { [weak self] newFilter in
+            guard let self else { return }
+            self.workshopService.settings.ageFilter = newFilter
+            self.workshopService.saveSettings()
+            if newFilter.includesMature && !self.workshopService.hasUnifiedLogin() {
+                self.promptQRLoginForMatureFilter()
+            }
+        }
+        controlWindow?.workshopPanel.onOpenQRLogin = { [weak self] in
+            self?.openSteamQRLoginWindow(pendingItemIDs: [])
+        }
+        controlWindow?.workshopPanel.onManageSteamAccount = { [weak self] in
+            self?.presentManageSteamAccountAlert()
+        }
+        controlWindow?.workshopPanel.onReinstallDownloader = { [weak self] in
+            self?.reinstallDepotDownloader()
         }
         controlWindow?.workshopPanel.onRequestPreviewImage = { [weak self] urlString, completion in
             self?.workshopService.loadPreviewImage(from: urlString, completion: completion)
@@ -203,20 +221,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             let ids = items.map { $0.id }
-            let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-            if savedUser.isEmpty {
-                self.controlWindow?.workshopPanel.presentSteamLoginSheet(pendingItemIDs: ids)
+            if let session = self.workshopService.unifiedSession, session.isValid {
+                self.startWorkshopDownload(itemIDs: ids, downloadingItemID: first.id, username: session.accountName, password: nil, guardCode: nil)
             } else {
-                self.startWorkshopDownload(itemIDs: ids, downloadingItemID: first.id, username: savedUser, password: nil, guardCode: nil)
+                let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                if savedUser.isEmpty || !self.workshopService.hasCachedSteamCredentials() {
+                    self.openSteamQRLoginWindow(pendingItemIDs: ids)
+                } else {
+                    self.startWorkshopDownload(itemIDs: ids, downloadingItemID: first.id, username: savedUser, password: nil, guardCode: nil)
+                }
             }
         }
         controlWindow?.workshopPanel.onDownloadRawWorkshopIDs = { [weak self] ids in
             guard let self else { return }
-            let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-            if savedUser.isEmpty {
-                self.controlWindow?.workshopPanel.presentSteamLoginSheet(pendingItemIDs: ids)
+            if let session = self.workshopService.unifiedSession, session.isValid {
+                self.startWorkshopDownload(itemIDs: ids, downloadingItemID: ids.first, username: session.accountName, password: nil, guardCode: nil)
             } else {
-                self.startWorkshopDownload(itemIDs: ids, downloadingItemID: ids.first, username: savedUser, password: nil, guardCode: nil)
+                let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                if savedUser.isEmpty || !self.workshopService.hasCachedSteamCredentials() {
+                    self.openSteamQRLoginWindow(pendingItemIDs: ids)
+                } else {
+                    self.startWorkshopDownload(itemIDs: ids, downloadingItemID: ids.first, username: savedUser, password: nil, guardCode: nil)
+                }
             }
         }
         controlWindow?.workshopPanel.onOpenExternalWorkshop = { [weak self] in
@@ -435,14 +461,153 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshWorkshopEnvironmentUI() {
-        let ready = workshopService.resolveSteamCmdExecutable() != nil
+        let ready = workshopService.resolveDepotDownloaderExecutable() != nil || workshopService.resolveSteamCmdExecutable() != nil
         let cachedLogin = workshopService.hasCachedSteamCredentials()
+        let displayUser = workshopService.unifiedSession?.accountName ?? workshopService.settings.steamUsername
         controlWindow?.workshopPanel.updateAccountStatus(
-            username: workshopService.settings.steamUsername,
+            username: displayUser,
             steamCmdReady: ready,
             hasCachedLogin: cachedLogin
         )
+        controlWindow?.workshopPanel.updateAgeFilter(workshopService.settings.ageFilter)
         controlWindow?.workshopPanel.updateDownloadDirectoryDisplay(workshopService.resolvedDownloadsDirectory())
+    }
+
+    private func promptQRLoginForMatureFilter() {
+        let alert = NSAlert()
+        alert.messageText = "查看成人级壁纸需要先登录 Steam 账号"
+        alert.informativeText = "扫码一次即可同时用于分级浏览和壁纸下载，凭证仅保存在本机。"
+        alert.addButton(withTitle: "Steam 扫码登录")
+        alert.addButton(withTitle: "取消")
+        alert.alertStyle = .informational
+        let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            if resp == .alertFirstButtonReturn {
+                self?.openSteamQRLoginWindow(pendingItemIDs: [])
+            }
+        }
+        if let win = controlWindow?.window, win.isVisible {
+            alert.beginSheetModal(for: win, completionHandler: handleChoice)
+        } else {
+            handleChoice(alert.runModal())
+        }
+    }
+
+    private func presentManageSteamAccountAlert() {
+        let account = workshopService.unifiedSession?.accountName ?? workshopService.settings.steamUsername
+        let alert = NSAlert()
+        alert.messageText = "当前已登录 Steam 账号「\(account)」"
+        alert.informativeText = "工坊分级浏览与壁纸下载共用此登录态，凭证仅保存在本机。"
+        alert.addButton(withTitle: "切换账号（重新扫码）")
+        alert.addButton(withTitle: "退出登录")
+        alert.addButton(withTitle: "取消")
+        alert.alertStyle = .informational
+        let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard let self else { return }
+            if resp == .alertFirstButtonReturn {
+                self.openSteamQRLoginWindow(pendingItemIDs: [])
+            } else if resp == .alertSecondButtonReturn {
+                self.workshopService.logoutUnifiedAccount()
+                self.refreshWorkshopEnvironmentUI()
+                self.controlWindow?.workshopPanel.appendLog("[账号] 已退出 Steam 登录并清理本地凭证。")
+                self.controlWindow?.workshopPanel.setStatus("已退出 Steam 登录。", busy: false)
+                self.controlWindow?.workshopPanel.refreshCurrentQuery()
+            }
+        }
+        if let win = controlWindow?.window, win.isVisible {
+            alert.beginSheetModal(for: win, completionHandler: handleChoice)
+        } else {
+            handleChoice(alert.runModal())
+        }
+    }
+
+    private func openSteamQRLoginWindow(pendingItemIDs: [String]) {
+        if let existing = steamQRLoginController {
+            existing.showWindow(nil)
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let qrCtrl = SteamQRLoginWindowController()
+        qrCtrl.onRetry = { [weak self, weak qrCtrl] in
+            guard let self, let qrCtrl else { return }
+            self.workshopService.cancelActiveQRLogin()
+            self.runQRLoginFlow(in: qrCtrl, pendingItemIDs: pendingItemIDs)
+        }
+        qrCtrl.onCancel = { [weak self] in
+            self?.workshopService.cancelActiveQRLogin()
+            self?.steamQRLoginController = nil
+        }
+        steamQRLoginController = qrCtrl
+        qrCtrl.showWindow(nil)
+        qrCtrl.window?.makeKeyAndOrderFront(nil)
+        runQRLoginFlow(in: qrCtrl, pendingItemIDs: pendingItemIDs)
+    }
+
+    private func runQRLoginFlow(in qrCtrl: SteamQRLoginWindowController, pendingItemIDs: [String]) {
+        qrCtrl.setLoading("正在向 Steam 请求登录二维码...")
+        workshopService.startQRLogin(
+            onStatus: { [weak qrCtrl] msg in
+                qrCtrl?.setLoading(msg)
+            },
+            onQRImage: { [weak qrCtrl] img in
+                qrCtrl?.displayQRCode(img, status: "请打开手机 Steam App 扫一扫确认登录")
+            },
+            logHandler: { [weak self] line in
+                self?.controlWindow?.workshopPanel.appendLog(line)
+            },
+            completion: { [weak self, weak qrCtrl] result in
+                guard let self else { return }
+                switch result {
+                case .success(let session):
+                    qrCtrl?.markCompletedAndClose()
+                    self.steamQRLoginController = nil
+                    self.refreshWorkshopEnvironmentUI()
+                    self.controlWindow?.workshopPanel.setStatus("已登录 Steam 账号「\(session.accountName)」，工坊浏览与下载已就绪。", busy: false)
+                    self.controlWindow?.workshopPanel.refreshCurrentQuery()
+                    if !pendingItemIDs.isEmpty {
+                        self.startWorkshopDownload(
+                            itemIDs: pendingItemIDs,
+                            downloadingItemID: pendingItemIDs.first,
+                            username: session.accountName,
+                            password: nil,
+                            guardCode: nil
+                        )
+                    }
+                case .failure(let error):
+                    if case SteamWorkshopError.downloadCancelled = error {
+                        return
+                    }
+                    qrCtrl?.showError("登录未完成：\(error.localizedDescription)")
+                }
+            }
+        )
+    }
+
+    private func reinstallDepotDownloader() {
+        controlWindow?.workshopPanel.setStatus("正在下载并安装 Steam 下载组件 (DepotDownloader)...", busy: true)
+        workshopService.installDepotDownloader(
+            logHandler: { [weak self] line in
+                self?.controlWindow?.workshopPanel.appendLog(line)
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                self.refreshWorkshopEnvironmentUI()
+                switch result {
+                case .success(let path):
+                    self.controlWindow?.workshopPanel.setStatus("Steam 下载组件已就绪（\(path.lastPathComponent)）。", busy: false)
+                case .failure(let error):
+                    self.controlWindow?.workshopPanel.setStatus("下载组件安装失败：\(error.localizedDescription)", busy: false)
+                    let alert = NSAlert()
+                    alert.messageText = "Steam 下载组件安装失败"
+                    alert.informativeText = error.localizedDescription
+                    alert.alertStyle = .warning
+                    if let win = self.controlWindow?.window, win.isVisible {
+                        alert.beginSheetModal(for: win)
+                    } else {
+                        alert.runModal()
+                    }
+                }
+            }
+        )
     }
 
     private func installOfficialSteamCmd() {
@@ -528,16 +693,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func fetchNativeWorkshopCatalog(search: String, sort: WorkshopSortOption, category: WorkshopCategoryTag, page: Int) {
+    private func fetchNativeWorkshopCatalog(
+        search: String,
+        sort: WorkshopSortOption,
+        category: WorkshopCategoryTag,
+        ageFilter: WorkshopAgeRatingFilter,
+        page: Int
+    ) {
         controlWindow?.workshopPanel.setStatus("正在从 Steam 创意工坊拉取第 \(page) 页（\(category.displayLabel)）...", busy: true)
-        workshopService.fetchWorkshopCatalog(searchText: search, sort: sort, category: category, page: page) { [weak self] result in
+        workshopService.fetchWorkshopCatalog(
+            searchText: search,
+            sort: sort,
+            category: category,
+            ageFilter: ageFilter,
+            page: page
+        ) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let items):
+            case .success(let fetchResult):
+                let items = fetchResult.items
                 self.currentWorkshopCatalog = items
-                let msg = items.isEmpty ? "当前筛选第 \(page) 页未匹配到创意工坊条目。" : nil
+                if fetchResult.webSessionExpired {
+                    self.controlWindow?.workshopPanel.appendLog("[账号] Steam 登录态已过期，请点击右上角账号按钮重新扫码登录。")
+                }
+                let msg: String?
+                if !items.isEmpty {
+                    msg = nil
+                } else if fetchResult.webSessionExpired {
+                    msg = "Steam 登录态已过期，请点击右上角重新扫码登录。"
+                } else if ageFilter.includesMature && !self.workshopService.hasUnifiedLogin() {
+                    msg = "查看成人级壁纸需要先登录 Steam 账号。\n点击右上角「Steam 登录」扫码一次，即可同时解锁分级列表与壁纸下载。"
+                } else if ageFilter.includesMature {
+                    msg = "当前筛选第 \(page) 页未匹配到条目。\n请确认你的 Steam 账号商店偏好设置中已勾选允许查看「成人内容 / 仅限成人的色情内容」，或尝试更换筛选条件。"
+                } else {
+                    msg = "当前筛选第 \(page) 页未匹配到创意工坊条目。"
+                }
                 self.refreshWorkshopDownloadedState(emptyMessage: msg)
-                self.controlWindow?.workshopPanel.setStatus("已加载「\(category.displayLabel)」第 \(page) 页共 \(items.count) 张壁纸。", busy: false)
+                if fetchResult.webSessionExpired {
+                    self.controlWindow?.workshopPanel.setStatus("Steam 登录态已过期，请重新扫码登录。", busy: false)
+                } else {
+                    self.controlWindow?.workshopPanel.setStatus("已加载「\(category.displayLabel)」第 \(page) 页共 \(items.count) 张壁纸。", busy: false)
+                }
             case .failure(let error):
                 self.currentWorkshopCatalog = []
                 self.refreshWorkshopDownloadedState(emptyMessage: "拉取工坊列表失败：\(error.localizedDescription)\n可点右上角「工具/导入 → 按工坊链接/ID 下载」或选择本地 431960 文件夹。")
@@ -547,7 +743,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startWorkshopDownload(itemIDs: [String], downloadingItemID: String?, username: String, password: String?, guardCode: String?) {
-        controlWindow?.workshopPanel.setStatus("正在通过官方 SteamCMD 下载工坊物品（\(itemIDs.joined(separator: ", "))）...", busy: true, downloadingItemID: downloadingItemID)
+        controlWindow?.workshopPanel.setStatus("正在下载工坊物品（\(itemIDs.joined(separator: ", "))）...", busy: true, downloadingItemID: downloadingItemID)
         workshopService.ensureReadyAndDownload(
             itemIDs: itemIDs,
             username: username,
@@ -578,11 +774,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let handleChoice: (NSApplication.ModalResponse) -> Void
                     if isAuthError {
                         alert.messageText = "Steam 登录凭证需要验证"
-                        alert.addButton(withTitle: "打开 Steam 登录重验")
+                        alert.addButton(withTitle: "打开 Steam 扫码登录")
                         alert.addButton(withTitle: "关闭")
                         handleChoice = { [weak self] resp in
                             if resp == .alertFirstButtonReturn {
-                                self?.controlWindow?.workshopPanel.presentSteamLoginSheet(pendingItemIDs: itemIDs)
+                                self?.openSteamQRLoginWindow(pendingItemIDs: itemIDs)
                             }
                         }
                     } else {
@@ -593,7 +789,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         handleChoice = { [weak self] resp in
                             guard let self else { return }
                             if resp == .alertFirstButtonReturn {
-                                let retryUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let retryUser = self.workshopService.unifiedSession?.accountName
+                                    ?? self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let fallbackUser = retryUser.isEmpty ? username : retryUser
                                 self.startWorkshopDownload(
                                     itemIDs: itemIDs,
@@ -603,7 +800,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     guardCode: nil
                                 )
                             } else if resp == .alertSecondButtonReturn {
-                                self.controlWindow?.workshopPanel.presentSteamLoginSheet(pendingItemIDs: itemIDs)
+                                self.openSteamQRLoginWindow(pendingItemIDs: itemIDs)
                             }
                         }
                     }

@@ -31,7 +31,7 @@ final class ControlWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        win.title = "基于Swift与Metal的macOS低功耗动态桌面渲染引擎系统 V1.0"
+        win.title = "Mac动态壁纸引擎"
         win.minSize = NSSize(width: 820, height: 540)
         win.maxSize = NSSize(width: 2400, height: 1800)
         win.isReleasedWhenClosed = false
@@ -50,7 +50,7 @@ final class ControlWindowController: NSWindowController {
 
         sidebarView.translatesAutoresizingMaskIntoConstraints = false
 
-        let appBrand = NSTextField(labelWithString: "动态桌面引擎")
+        let appBrand = NSTextField(labelWithString: "Mac动态壁纸引擎")
         appBrand.translatesAutoresizingMaskIntoConstraints = false
         appBrand.font = NSFont.systemFont(ofSize: 15, weight: .bold)
 

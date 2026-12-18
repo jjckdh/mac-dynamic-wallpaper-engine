@@ -35,7 +35,7 @@ final class StatusBarController {
         } else {
             btn.title = "壁纸"
         }
-        btn.toolTip = "基于Swift与Metal的macOS低功耗动态桌面渲染引擎系统 V1.0"
+        btn.toolTip = "Mac动态壁纸引擎"
     }
 
     private func configureMenu() {

@@ -68,7 +68,7 @@ final class MacDynamicWallpaperSaverView: ScreenSaverView {
 
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 226))
 
-        let titleLabel = NSTextField(labelWithString: "基于Swift与Metal的macOS低功耗动态桌面渲染引擎系统")
+        let titleLabel = NSTextField(labelWithString: "Mac动态壁纸引擎")
         titleLabel.frame = NSRect(x: 24, y: 178, width: 392, height: 22)
         titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
 

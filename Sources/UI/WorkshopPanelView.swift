@@ -10,6 +10,10 @@ final class WorkshopPanelView: NSView {
     private let loginBtn = NSButton(title: "Steam 登录", target: nil, action: nil)
     private let toolsPopup = NSPopUpButton(frame: .zero, pullsDown: true)
 
+    private let everyoneCheck = NSButton(checkboxWithTitle: "大众级", target: nil, action: nil)
+    private let questionableCheck = NSButton(checkboxWithTitle: "家长指导级", target: nil, action: nil)
+    private let matureCheck = NSButton(checkboxWithTitle: "成人级", target: nil, action: nil)
+
     private let scrollView = NSScrollView()
     private let gridHost = FlippedContentView()
     private let emptyHintLabel = NSTextField(labelWithString: "")
@@ -40,7 +44,11 @@ final class WorkshopPanelView: NSView {
     private var steamCmdReady: Bool = false
     private var hasCachedLogin: Bool = false
 
-    var onQueryCatalog: ((String, WorkshopSortOption, WorkshopCategoryTag, Int) -> Void)?
+    var onQueryCatalog: ((String, WorkshopSortOption, WorkshopCategoryTag, WorkshopAgeRatingFilter, Int) -> Void)?
+    var onAgeFilterChanged: ((WorkshopAgeRatingFilter) -> Void)?
+    var onOpenQRLogin: (() -> Void)?
+    var onManageSteamAccount: (() -> Void)?
+    var onReinstallDownloader: (() -> Void)?
     var onRequestPreviewImage: ((String, @escaping (NSImage?) -> Void) -> Void)?
     var onDownloadWorkshopItems: (([WorkshopCatalogItem]) -> Void)?
     var onDownloadRawWorkshopIDs: (([String]) -> Void)?
@@ -121,8 +129,7 @@ final class WorkshopPanelView: NSView {
             ("按工坊链接 / ID 下载...", #selector(handleOpenDirectIDSheet), false),
             ("扫描本地 431960 目录", #selector(handleScanLocal431960), true),
             ("选择工坊文件夹导入...", #selector(handleChooseFolders), false),
-            ("安装/重装官方 SteamCMD", #selector(handleInstallSteamCmd), true),
-            ("手动指定 SteamCMD 路径...", #selector(handlePickSteamCmd), false),
+            ("重装 Steam 下载组件 (DepotDownloader)", #selector(handleReinstallDownloader), true),
             ("在外部浏览器打开创意工坊", #selector(handleOpenExternal), true),
         ]
         for (label, sel, addSep) in menuSpecs {
@@ -139,6 +146,36 @@ final class WorkshopPanelView: NSView {
         toolbarStack.alignment = .centerY
         toolbarStack.spacing = 6
         toolbarStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let ageLabel = NSTextField(labelWithString: "年龄分级:")
+        ageLabel.font = NSFont.systemFont(ofSize: 12)
+        ageLabel.textColor = .secondaryLabelColor
+        ageLabel.translatesAutoresizingMaskIntoConstraints = false
+        ageLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        [everyoneCheck, questionableCheck, matureCheck].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            $0.font = NSFont.systemFont(ofSize: 12)
+            $0.target = self
+            $0.action = #selector(handleAgeCheckboxChanged)
+            $0.setContentHuggingPriority(.required, for: .horizontal)
+        }
+        everyoneCheck.state = .on
+        questionableCheck.state = .off
+        matureCheck.state = .off
+
+        let ageSpacer = NSView()
+        ageSpacer.translatesAutoresizingMaskIntoConstraints = false
+        ageSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        ageSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let ageFilterStack = NSStackView(views: [
+            ageLabel, everyoneCheck, questionableCheck, matureCheck, ageSpacer,
+        ])
+        ageFilterStack.orientation = .horizontal
+        ageFilterStack.alignment = .centerY
+        ageFilterStack.spacing = 10
+        ageFilterStack.translatesAutoresizingMaskIntoConstraints = false
 
         gridHost.translatesAutoresizingMaskIntoConstraints = true
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -222,6 +259,7 @@ final class WorkshopPanelView: NSView {
         addSubview(title)
         addSubview(hintLabel)
         addSubview(toolbarStack)
+        addSubview(ageFilterStack)
         addSubview(scrollView)
         addSubview(emptyHintLabel)
         addSubview(bottomBarStack)
@@ -240,7 +278,11 @@ final class WorkshopPanelView: NSView {
             toolbarStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             toolbarStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
 
-            scrollView.topAnchor.constraint(equalTo: toolbarStack.bottomAnchor, constant: 12),
+            ageFilterStack.topAnchor.constraint(equalTo: toolbarStack.bottomAnchor, constant: 8),
+            ageFilterStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            ageFilterStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+
+            scrollView.topAnchor.constraint(equalTo: ageFilterStack.bottomAnchor, constant: 10),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             scrollView.bottomAnchor.constraint(equalTo: bottomBarStack.topAnchor, constant: -10),
@@ -278,6 +320,17 @@ final class WorkshopPanelView: NSView {
             let short = clean.count > 9 ? String(clean.prefix(8)) + "…" : clean
             loginBtn.title = hasCachedLogin ? "已登录: \(short)" : "待验证: \(short)"
         }
+    }
+
+    func updateAgeFilter(_ filter: WorkshopAgeRatingFilter) {
+        let normalized = filter.normalized
+        everyoneCheck.state = normalized.showEveryone ? .on : .off
+        questionableCheck.state = normalized.showQuestionable ? .on : .off
+        matureCheck.state = normalized.showMature ? .on : .off
+    }
+
+    func refreshCurrentQuery() {
+        triggerCurrentQuery()
     }
 
     func updateDownloadDirectoryDisplay(_ url: URL) {
@@ -421,13 +474,21 @@ final class WorkshopPanelView: NSView {
            let cat = WorkshopCategoryTag(rawValue: raw) {
             return cat
         }
-        return .everyoneVideo
+        return .allVideo
+    }
+
+    private func currentAgeFilter() -> WorkshopAgeRatingFilter {
+        WorkshopAgeRatingFilter(
+            showEveryone: everyoneCheck.state == .on,
+            showQuestionable: questionableCheck.state == .on,
+            showMature: matureCheck.state == .on
+        ).normalized
     }
 
     private func triggerCurrentQuery() {
         pageLabel.stringValue = "第 \(currentPage) 页"
         prevPageBtn.isEnabled = currentPage > 1
-        onQueryCatalog?(searchField.stringValue, selectedSort(), selectedCategory(), currentPage)
+        onQueryCatalog?(searchField.stringValue, selectedSort(), selectedCategory(), currentAgeFilter(), currentPage)
     }
 
     private func rebuildGrid() {
@@ -499,6 +560,20 @@ final class WorkshopPanelView: NSView {
         triggerCurrentQuery()
     }
 
+    @objc private func handleAgeCheckboxChanged() {
+        if everyoneCheck.state != .on && questionableCheck.state != .on && matureCheck.state != .on {
+            everyoneCheck.state = .on
+        }
+        let filter = currentAgeFilter()
+        currentPage = 1
+        onAgeFilterChanged?(filter)
+        triggerCurrentQuery()
+    }
+
+    @objc private func handleReinstallDownloader() {
+        onReinstallDownloader?()
+    }
+
     @objc private func handleRefreshCurrentPage() {
         triggerCurrentQuery()
     }
@@ -515,7 +590,12 @@ final class WorkshopPanelView: NSView {
     }
 
     @objc private func handleOpenLoginSheet() {
-        presentSteamLoginSheet(pendingItemIDs: [])
+        let clean = savedUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hasCachedLogin && !clean.isEmpty {
+            onManageSteamAccount?()
+        } else {
+            onOpenQRLogin?()
+        }
     }
 
     @objc private func handleOpenDirectIDSheet() {

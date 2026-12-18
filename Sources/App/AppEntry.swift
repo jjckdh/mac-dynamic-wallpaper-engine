@@ -27,7 +27,7 @@ struct AppEntry {
 private enum SelfTestRunner {
     static func runAll() -> Bool {
         print("============================================================")
-        print(" 基于Swift与Metal的macOS低功耗动态桌面渲染引擎系统 V1.0 - 自动化自检")
+        print(" Mac动态壁纸引擎 - 自动化自检")
         print("============================================================")
 
         do {
@@ -405,10 +405,48 @@ private enum SelfTestRunner {
         try assertTrue(!DesktopWindowManager.shouldRebuildScreens(existingFrames: [mainFrame], currentFrames: [mainFrame]), "相同屏幕 Frame 不应销毁重建桌面壁纸窗口（防止最小化黑闪）")
         try assertTrue(DesktopWindowManager.shouldRebuildScreens(existingFrames: [mainFrame], currentFrames: [NSRect(x: 0, y: 0, width: 1920, height: 1080)]), "显示器分辨率或外接屏变化时应触发桌面窗口重建")
 
-        // 4. Validate native browse URL builder & live HTML parser (matching 2026 React SSR markup)
-        let browseURL = SteamWorkshopService.buildBrowsePageURL(searchText: "aurora", sort: .trend, category: .everyoneVideo, page: 2)
+        // 4. Validate native browse URL builder, age rating filters, web session cookies & HTML parser
+        let browseURL = SteamWorkshopService.buildBrowsePageURL(searchText: "aurora", sort: .trend, category: .allVideo, ageFilter: .defaultFilter, page: 2)
         let browseStr = browseURL?.absoluteString ?? ""
-        try assertTrue(browseStr.contains("appid=431960") && browseStr.contains("searchtext=aurora") && browseStr.contains("p=2"), "工坊列表 URL 参数拼接异常")
+        try assertTrue(
+            browseStr.contains("appid=431960")
+                && browseStr.contains("searchtext=aurora")
+                && browseStr.contains("p=2")
+                && browseStr.contains("requiredtags%5B%5D=Everyone")
+                && browseStr.contains("excludedtags%5B%5D=Questionable")
+                && browseStr.contains("excludedtags%5B%5D=Mature"),
+            "默认全年龄工坊列表 URL 参数拼接异常: \(browseStr)"
+        )
+
+        let matureOnlyFilter = WorkshopAgeRatingFilter(showEveryone: false, showQuestionable: false, showMature: true)
+        let matureStr = SteamWorkshopService.buildBrowsePageURL(searchText: "", sort: .trend, category: .anime, ageFilter: matureOnlyFilter, page: 1)?.absoluteString ?? ""
+        try assertTrue(
+            matureStr.contains("requiredtags%5B%5D=Video")
+                && matureStr.contains("requiredtags%5B%5D=Anime")
+                && matureStr.contains("requiredtags%5B%5D=Mature")
+                && matureStr.contains("excludedtags%5B%5D=Everyone")
+                && matureStr.contains("excludedtags%5B%5D=Questionable"),
+            "18+ 成人分级 URL 参数拼接异常: \(matureStr)"
+        )
+
+        let twoAgesFilter = WorkshopAgeRatingFilter(showEveryone: true, showQuestionable: true, showMature: false)
+        let twoAgesStr = SteamWorkshopService.buildBrowsePageURL(searchText: "", sort: .trend, category: .allVideo, ageFilter: twoAgesFilter, page: 1)?.absoluteString ?? ""
+        try assertTrue(
+            !twoAgesStr.contains("requiredtags%5B%5D=Everyone")
+                && !twoAgesStr.contains("requiredtags%5B%5D=Questionable")
+                && twoAgesStr.contains("excludedtags%5B%5D=Mature"),
+            "双勾选年龄分级应仅排除未选标签: \(twoAgesStr)"
+        )
+
+        let allAgesFilter = WorkshopAgeRatingFilter(showEveryone: true, showQuestionable: true, showMature: true)
+        let allAgesStr = SteamWorkshopService.buildBrowsePageURL(searchText: "", sort: .trend, category: .allVideo, ageFilter: allAgesFilter, page: 1)?.absoluteString ?? ""
+        try assertTrue(
+            !allAgesStr.contains("excludedtags%5B%5D=")
+                && !allAgesStr.contains("requiredtags%5B%5D=Everyone")
+                && !allAgesStr.contains("requiredtags%5B%5D=Questionable")
+                && !allAgesStr.contains("requiredtags%5B%5D=Mature"),
+            "全勾选年龄分级不应附加任何年龄过滤参数: \(allAgesStr)"
+        )
 
         let sampleSSR = """
         <div>
@@ -417,14 +455,101 @@ private enum SelfTestRunner {
           <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3854744485" class="y"><img alt="暖铜波浪 &quot;4K&quot;" src="https://images.steamusercontent.com/ugc/222/?imw=322&amp;imh=322"/></a>
         </div>
         """
-        let parsedCatalog = SteamWorkshopService.parseBrowseHTML(sampleSSR, tagLabel: "精选视频")
+        let parsedCatalog = SteamWorkshopService.parseBrowseHTML(sampleSSR, tagLabel: "全部视频")
         try assertTrue(parsedCatalog.count == 2, "HTML 解析去重计数异常: \(parsedCatalog.count)")
         try assertTrue(parsedCatalog[0].id == "3854624434" && parsedCatalog[0].title == "极光流体 & 深空夜色", "HTML 第一条解析标题异常")
         try assertTrue(parsedCatalog[1].id == "3854744485" && parsedCatalog[1].title == "暖铜波浪 \"4K\"", "HTML 属性顺序反转与实体解码异常")
 
+        let classicLoggedInHTML = """
+        <div class="workshopItem">
+          <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3900112233">
+            <div class="workshopItemPreviewHolder">
+              <img class="workshopItemPreviewImage" src="https://images.steamusercontent.com/ugc/333/?imw=322"/>
+            </div>
+          </a>
+          <img class="fileRating" src="https://community.fastly.steamstatic.com/public/images/sharedfiles/not-yet.png"/>
+          <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3900112233">
+            <div class="workshopItemTitle ellipsis">赛博霓虹 <b>4K</b></div>
+          </a>
+        </div>
+        """
+        let parsedClassic = SteamWorkshopService.parseBrowseHTML(classicLoggedInHTML, tagLabel: "全部视频")
+        try assertTrue(parsedClassic.count == 1, "经典登录态 HTML 解析数量异常: \(parsedClassic.count)")
+        try assertTrue(parsedClassic[0].id == "3900112233" && parsedClassic[0].title == "赛博霓虹 4K", "经典登录态 HTML 标题提取异常: \(parsedClassic[0].title)")
+
+        // Synthetic account.config protobuf (Field 4 map entry: key=1, val=2) + raw deflate roundtrip
+        var entryProto = Data()
+        SteamProtobufCodec.appendString(field: 1, value: "steam_demo_user", to: &entryProto)
+        SteamProtobufCodec.appendString(field: 2, value: "mock_refresh_jwt_token", to: &entryProto)
+        var storeProto = Data()
+        SteamProtobufCodec.appendBytes(field: 4, value: entryProto, to: &storeProto)
+        guard let deflatedStore = SteamCompressionHelper.deflateRaw(storeProto) else {
+            throw NSError(domain: "SelfTest", code: 9, userInfo: [NSLocalizedDescriptionKey: "account.config 压缩测试失败"])
+        }
+        let parsedTokens = SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: deflatedStore)
+        try assertTrue(
+            parsedTokens["steam_demo_user"] == "mock_refresh_jwt_token",
+            "account.config Protobuf + Deflate 解析异常: \(parsedTokens)"
+        )
+
+        // Synthetic Steam JWT decode
+        let jwtHeader = Data("{\"typ\":\"JWT\",\"alg\":\"EdDSA\"}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let jwtBody = Data("{\"iss\":\"steam\",\"sub\":\"76561198000000001\",\"exp\":1900000000,\"aud\":[\"client\"]}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let mockJWT = "\(jwtHeader).\(jwtBody).sig"
+        let decodedJWT = SteamAccountStoreParser.decodeJWTPayload(mockJWT)
+        try assertTrue(
+            decodedJWT?.steamID == 76561198000000001 && decodedJWT?.exp != nil,
+            "Steam JWT 解析异常"
+        )
+
+        // Synthetic inverted-polarity half-block QR rendering
+        let sampleQRRow = String(repeating: "█", count: 21)
+        let sampleQRLines = [sampleQRRow] + Array(repeating: "██▀▄ ▀▄██▀▄ ▀▄██▀▄ ▀▄", count: 9) + [sampleQRRow]
+        let qrImg = SteamAccountStoreParser.renderQRImage(fromUnicodeHalfBlockLines: sampleQRLines, targetPixels: 240)
+        try assertTrue(qrImg != nil && (qrImg?.size.width ?? 0) >= 240, "Unicode 半块字符渲染二维码失败")
+
+        let mockUnifiedSession = SteamUnifiedSession(
+            accountName: "steam_demo_user",
+            steamID: 76561198000000001,
+            refreshToken: mockJWT,
+            accessToken: "mock_web_access_token",
+            accessTokenExpiresAt: Date().addingTimeInterval(3600),
+            savedAt: Date()
+        )
+        let cookieHeader = SteamWorkshopService.buildBrowseCookieHeader(session: mockUnifiedSession, ageFilter: matureOnlyFilter) ?? ""
+        try assertTrue(
+            cookieHeader.contains("steamLoginSecure=76561198000000001%7C%7Cmock_web_access_token")
+                && cookieHeader.contains("sessionid=")
+                && cookieHeader.contains("wants_mature_content=1")
+                && cookieHeader.contains("birthtime=568022401"),
+            "统一会话 Cookie 请求头拼接异常: \(cookieHeader)"
+        )
+
+        service.saveUnifiedSession(mockUnifiedSession)
+        try assertTrue(service.hasUnifiedLogin(), "保存统一登录态后状态应为已登录")
+        let sessionAttrs = try FileManager.default.attributesOfItem(atPath: service.unifiedSessionURL.path)
+        let posixPerm = (sessionAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        try assertTrue((posixPerm & 0o777) == 0o600, "steam_auth_session.json 权限应为 0600，实际: \(String(posixPerm, radix: 8))")
+        service.logoutUnifiedAccount()
+        try assertTrue(
+            !service.hasUnifiedLogin()
+                && !FileManager.default.fileExists(atPath: service.unifiedSessionURL.path)
+                && service.settings.steamUsername.isEmpty,
+            "退出统一登录态清理失败"
+        )
+
+        let legacyWorkshopJson = """
+        {"steamUsername":"legacy_user"}
+        """
+        let decodedLegacySettings = try JSONDecoder().decode(WorkshopSettings.self, from: Data(legacyWorkshopJson.utf8))
+        try assertTrue(decodedLegacySettings.steamUsername == "legacy_user" && decodedLegacySettings.ageFilter == .defaultFilter, "旧版 workshop_config.json 向后兼容解码异常")
+
         // 5. Verify native WorkshopPanelView initializes & toggles cleanly without WebKit
         let panel = WorkshopPanelView(frame: NSRect(x: 0, y: 0, width: 920, height: 620))
-        panel.updateAccountStatus(username: "steam_demo_user", steamCmdReady: true)
+        panel.updateAccountStatus(username: "steam_demo_user", steamCmdReady: true, hasCachedLogin: true)
+        panel.updateAgeFilter(matureOnlyFilter)
         panel.updateCatalog(parsedCatalog, downloadedIDs: ["3854624434"], downloadedTitles: [])
         panel.setLogExpanded(true)
 
@@ -632,9 +757,9 @@ private enum SelfTestRunner {
 
             var liveCatalog: [WorkshopCatalogItem] = []
             var fetchDone = false
-            wsService.fetchWorkshopCatalog(searchText: "", sort: .trend, category: .everyoneVideo, page: 1) { result in
+            wsService.fetchWorkshopCatalog(searchText: "", sort: .trend, category: .allVideo, ageFilter: .defaultFilter, page: 1) { result in
                 if case .success(let fetched) = result {
-                    liveCatalog = Array(fetched.prefix(16))
+                    liveCatalog = Array(fetched.items.prefix(16))
                 }
                 fetchDone = true
             }

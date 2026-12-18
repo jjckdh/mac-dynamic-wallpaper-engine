@@ -21,17 +21,16 @@ enum WorkshopSortOption: String, CaseIterable {
 }
 
 enum WorkshopCategoryTag: String, CaseIterable {
-    case everyoneVideo = "everyone_video"
+    case allVideo = "all_video"
     case landscape = "landscape"
     case anime = "anime"
     case scifi = "scifi"
     case abstract = "abstract"
-    case allVideo = "all_video"
 
     var displayLabel: String {
         switch self {
-        case .everyoneVideo:
-            return "精选视频"
+        case .allVideo:
+            return "全部视频"
         case .landscape:
             return "自然风景"
         case .anime:
@@ -40,27 +39,96 @@ enum WorkshopCategoryTag: String, CaseIterable {
             return "科幻赛博"
         case .abstract:
             return "抽象极简"
-        case .allVideo:
-            return "全部视频"
         }
     }
 
     var requiredTags: [String] {
         switch self {
-        case .everyoneVideo:
-            return ["Video", "Everyone"]
-        case .landscape:
-            return ["Video", "Landscape", "Everyone"]
-        case .anime:
-            return ["Video", "Anime", "Everyone"]
-        case .scifi:
-            return ["Video", "Sci-Fi", "Everyone"]
-        case .abstract:
-            return ["Video", "Abstract", "Everyone"]
         case .allVideo:
             return ["Video"]
+        case .landscape:
+            return ["Video", "Landscape"]
+        case .anime:
+            return ["Video", "Anime"]
+        case .scifi:
+            return ["Video", "Sci-Fi"]
+        case .abstract:
+            return ["Video", "Abstract"]
         }
     }
+}
+
+struct WorkshopAgeRatingFilter: Codable, Equatable {
+    var showEveryone: Bool
+    var showQuestionable: Bool
+    var showMature: Bool
+
+    static let defaultFilter = WorkshopAgeRatingFilter(
+        showEveryone: true,
+        showQuestionable: false,
+        showMature: false
+    )
+
+    var normalized: WorkshopAgeRatingFilter {
+        if !showEveryone && !showQuestionable && !showMature {
+            return .defaultFilter
+        }
+        return self
+    }
+
+    var selectedSteamTags: [String] {
+        let f = normalized
+        var tags: [String] = []
+        if f.showEveryone { tags.append("Everyone") }
+        if f.showQuestionable { tags.append("Questionable") }
+        if f.showMature { tags.append("Mature") }
+        return tags
+    }
+
+    var excludedSteamTags: [String] {
+        let f = normalized
+        var tags: [String] = []
+        if !f.showEveryone { tags.append("Everyone") }
+        if !f.showQuestionable { tags.append("Questionable") }
+        if !f.showMature { tags.append("Mature") }
+        return tags
+    }
+
+    var includesMature: Bool { normalized.showMature }
+    var includesQuestionableOrMature: Bool { normalized.showQuestionable || normalized.showMature }
+}
+
+struct SteamUnifiedSession: Codable, Equatable {
+    var accountName: String
+    var steamID: UInt64
+    var refreshToken: String
+    var accessToken: String
+    var accessTokenExpiresAt: Date?
+    var savedAt: Date
+
+    var isValid: Bool {
+        !accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && steamID > 0
+            && !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var steamLoginSecureCookie: String? {
+        let clean = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard steamID > 0, !clean.isEmpty else { return nil }
+        return "\(steamID)%7C%7C\(clean)"
+    }
+
+    var needsAccessTokenRefresh: Bool {
+        let clean = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return true }
+        guard let exp = accessTokenExpiresAt else { return true }
+        return Date().addingTimeInterval(10 * 60) >= exp
+    }
+}
+
+struct WorkshopCatalogFetchResult: Equatable {
+    var items: [WorkshopCatalogItem]
+    var webSessionExpired: Bool
 }
 
 struct WorkshopCatalogItem: Codable, Equatable, Identifiable {
@@ -85,13 +153,46 @@ struct WorkshopSettings: Codable, Equatable {
     var customSteamCmdPath: String?
     var lastLoginVerifiedAt: Date? = nil
     var customDownloadDirectory: String? = nil
+    var ageFilter: WorkshopAgeRatingFilter = .defaultFilter
 
     static let defaultSettings = WorkshopSettings(
         steamUsername: "",
         customSteamCmdPath: nil,
         lastLoginVerifiedAt: nil,
-        customDownloadDirectory: nil
+        customDownloadDirectory: nil,
+        ageFilter: .defaultFilter
     )
+
+    init(
+        steamUsername: String,
+        customSteamCmdPath: String?,
+        lastLoginVerifiedAt: Date? = nil,
+        customDownloadDirectory: String? = nil,
+        ageFilter: WorkshopAgeRatingFilter = .defaultFilter
+    ) {
+        self.steamUsername = steamUsername
+        self.customSteamCmdPath = customSteamCmdPath
+        self.lastLoginVerifiedAt = lastLoginVerifiedAt
+        self.customDownloadDirectory = customDownloadDirectory
+        self.ageFilter = ageFilter
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case steamUsername
+        case customSteamCmdPath
+        case lastLoginVerifiedAt
+        case customDownloadDirectory
+        case ageFilter
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        steamUsername = try c.decodeIfPresent(String.self, forKey: .steamUsername) ?? ""
+        customSteamCmdPath = try c.decodeIfPresent(String.self, forKey: .customSteamCmdPath)
+        lastLoginVerifiedAt = try c.decodeIfPresent(Date.self, forKey: .lastLoginVerifiedAt)
+        customDownloadDirectory = try c.decodeIfPresent(String.self, forKey: .customDownloadDirectory)
+        ageFilter = try c.decodeIfPresent(WorkshopAgeRatingFilter.self, forKey: .ageFilter) ?? .defaultFilter
+    }
 }
 
 struct WorkshopScanReport: Equatable {
