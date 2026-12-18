@@ -173,13 +173,15 @@ struct WorkshopSettings: Codable, Equatable {
     var lastLoginVerifiedAt: Date? = nil
     var customDownloadDirectory: String? = nil
     var ageFilter: WorkshopAgeRatingFilter = .defaultFilter
+    var preferredCellID: Int? = nil
 
     static let defaultSettings = WorkshopSettings(
         steamUsername: "",
         customSteamCmdPath: nil,
         lastLoginVerifiedAt: nil,
         customDownloadDirectory: nil,
-        ageFilter: .defaultFilter
+        ageFilter: .defaultFilter,
+        preferredCellID: nil
     )
 
     init(
@@ -187,13 +189,15 @@ struct WorkshopSettings: Codable, Equatable {
         customSteamCmdPath: String?,
         lastLoginVerifiedAt: Date? = nil,
         customDownloadDirectory: String? = nil,
-        ageFilter: WorkshopAgeRatingFilter = .defaultFilter
+        ageFilter: WorkshopAgeRatingFilter = .defaultFilter,
+        preferredCellID: Int? = nil
     ) {
         self.steamUsername = steamUsername
         self.customSteamCmdPath = customSteamCmdPath
         self.lastLoginVerifiedAt = lastLoginVerifiedAt
         self.customDownloadDirectory = customDownloadDirectory
         self.ageFilter = ageFilter
+        self.preferredCellID = preferredCellID
     }
 
     enum CodingKeys: String, CodingKey {
@@ -202,6 +206,7 @@ struct WorkshopSettings: Codable, Equatable {
         case lastLoginVerifiedAt
         case customDownloadDirectory
         case ageFilter
+        case preferredCellID
     }
 
     init(from decoder: Decoder) throws {
@@ -211,6 +216,24 @@ struct WorkshopSettings: Codable, Equatable {
         lastLoginVerifiedAt = try c.decodeIfPresent(Date.self, forKey: .lastLoginVerifiedAt)
         customDownloadDirectory = try c.decodeIfPresent(String.self, forKey: .customDownloadDirectory)
         ageFilter = try c.decodeIfPresent(WorkshopAgeRatingFilter.self, forKey: .ageFilter) ?? .defaultFilter
+        preferredCellID = try c.decodeIfPresent(Int.self, forKey: .preferredCellID)
+    }
+}
+
+struct WorkshopDownloadProgressEvent: Equatable {
+    enum Kind: Equatable {
+        case stage(statusText: String, badgeText: String)
+        case percentage(Double, statusText: String?)
+    }
+
+    var kind: Kind
+
+    static func stage(statusText: String, badgeText: String) -> WorkshopDownloadProgressEvent {
+        WorkshopDownloadProgressEvent(kind: .stage(statusText: statusText, badgeText: badgeText))
+    }
+
+    static func percentage(_ value: Double, statusText: String? = nil) -> WorkshopDownloadProgressEvent {
+        WorkshopDownloadProgressEvent(kind: .percentage(value, statusText: statusText))
     }
 }
 

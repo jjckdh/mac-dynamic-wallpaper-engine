@@ -232,12 +232,15 @@ final class WorkshopPanelView: NSView {
         downloadProgressBar.isHidden = true
         downloadProgressBar.setAccessibilityLabel("下载进度")
         downloadProgressBar.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        downloadProgressBar.setContentHuggingPriority(.required, for: .horizontal)
+        downloadProgressBar.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         downloadProgressLabel.translatesAutoresizingMaskIntoConstraints = false
         downloadProgressLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         downloadProgressLabel.textColor = .secondaryLabelColor
         downloadProgressLabel.isHidden = true
         downloadProgressLabel.setContentHuggingPriority(.required, for: .horizontal)
+        downloadProgressLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         stopBtn.target = self
         stopBtn.action = #selector(handleStopClick)
@@ -387,8 +390,13 @@ final class WorkshopPanelView: NSView {
         downloadProgressBar.isHidden = !showsDownloadProgress
         downloadProgressLabel.isHidden = !showsDownloadProgress
         if showsDownloadProgress {
+            downloadProgressBar.isIndeterminate = true
             downloadProgressBar.doubleValue = 0
-            downloadProgressLabel.stringValue = "0%"
+            downloadProgressBar.startAnimation(nil)
+            downloadProgressLabel.stringValue = "连接中"
+        } else {
+            downloadProgressBar.stopAnimation(nil)
+            downloadProgressBar.isIndeterminate = false
         }
         stopBtn.isHidden = !busy
         if busy {
@@ -399,10 +407,24 @@ final class WorkshopPanelView: NSView {
         rebuildGrid()
     }
 
-    func updateDownloadProgress(percent: Double) {
+    func updateDownloadStage(statusText: String, badgeText: String) {
+        statusLabel.stringValue = statusText
+        if downloadProgressBar.isIndeterminate {
+            downloadProgressLabel.stringValue = badgeText
+        }
+    }
+
+    func updateDownloadProgress(percent: Double, statusText: String? = nil) {
         let clamped = max(0, min(100, percent))
+        if downloadProgressBar.isIndeterminate {
+            downloadProgressBar.stopAnimation(nil)
+            downloadProgressBar.isIndeterminate = false
+        }
         downloadProgressBar.doubleValue = clamped
         downloadProgressLabel.stringValue = String(format: "%.0f%%", clamped)
+        if let statusText {
+            statusLabel.stringValue = statusText
+        }
     }
 
     func setLogExpanded(_ expanded: Bool) {

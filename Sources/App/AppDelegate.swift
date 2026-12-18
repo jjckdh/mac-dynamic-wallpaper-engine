@@ -20,7 +20,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controlWindow: ControlWindowController?
     private var statusBar: StatusBarController?
     private var telemetryTimer: Timer?
+    private var localWorkshopWatchTimer: Timer?
+    private var didBecomeActiveObserver: NSObjectProtocol?
     private var steamQRLoginController: SteamQRLoginWindowController?
+    private var isWorkshopDownloadActive = false
+    private var autoScannedLocalWorkshopFolders: Set<String> = []
+    private var lastLocalWorkshopDirModDate: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -30,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for wid in migratedIDs {
             workshopService.cleanupCachedWorkshopFolder(itemID: wid)
         }
+
+        autoScannedLocalWorkshopFolders = Set(library.items.compactMap { $0.workshopItemID })
 
         windowManager.start()
         setupStatusBar()
@@ -45,8 +52,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.refreshTelemetry()
         }
+        localWorkshopWatchTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            self?.autoDetectLocalSteamWorkshopDownloads()
+        }
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.autoDetectLocalSteamWorkshopDownloads()
+        }
         refreshTelemetry()
         showControlWindow()
+        autoDetectLocalSteamWorkshopDownloads()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -60,6 +78,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         telemetryTimer?.invalidate()
+        localWorkshopWatchTimer?.invalidate()
+        if let observer = didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            didBecomeActiveObserver = nil
+        }
         powerGovernor.stopMonitoring()
         playlistScheduler.stop()
         library.saveSettings()
@@ -656,11 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             password: password,
             guardCode: guardCode,
             logHandler: { [weak self] line in
-                guard let self else { return }
-                self.controlWindow?.workshopPanel.appendLog(line)
-                if let percent = SteamWorkshopService.parseDepotDownloaderProgress(from: line) {
-                    self.controlWindow?.workshopPanel.updateDownloadProgress(percent: percent)
-                }
+                self?.controlWindow?.workshopPanel.appendLog(line)
             },
             completion: { [weak self] result in
                 guard let self else { return }
@@ -704,7 +723,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ageFilter: WorkshopAgeRatingFilter,
         page: Int
     ) {
-        controlWindow?.workshopPanel.setStatus("正在从 Steam 创意工坊拉取第 \(page) 页（\(category.displayLabel)）...", busy: true)
+        if !isWorkshopDownloadActive {
+            controlWindow?.workshopPanel.setStatus("正在从 Steam 创意工坊拉取第 \(page) 页（\(category.displayLabel)）...", busy: true)
+        }
         workshopService.fetchWorkshopCatalog(
             searchText: search,
             sort: sort,
@@ -733,31 +754,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     msg = "当前筛选第 \(page) 页未匹配到创意工坊条目。"
                 }
                 self.refreshWorkshopDownloadedState(emptyMessage: msg)
-                if fetchResult.webSessionExpired {
-                    self.controlWindow?.workshopPanel.setStatus("Steam 登录态已过期，请重新扫码登录。", busy: false)
-                } else {
-                    self.controlWindow?.workshopPanel.setStatus("已加载「\(category.displayLabel)」第 \(page) 页共 \(items.count) 张壁纸。", busy: false)
+                if !self.isWorkshopDownloadActive {
+                    if fetchResult.webSessionExpired {
+                        self.controlWindow?.workshopPanel.setStatus("Steam 登录态已过期，请重新扫码登录。", busy: false)
+                    } else {
+                        self.controlWindow?.workshopPanel.setStatus("已加载「\(category.displayLabel)」第 \(page) 页共 \(items.count) 张壁纸。", busy: false)
+                    }
                 }
             case .failure(let error):
                 self.currentWorkshopCatalog = []
                 self.refreshWorkshopDownloadedState(emptyMessage: "拉取工坊列表失败：\(error.localizedDescription)\n可点右上角「工具/导入 → 按工坊链接/ID 下载」或选择本地 431960 文件夹。")
-                self.controlWindow?.workshopPanel.setStatus("工坊列表拉取失败：\(error.localizedDescription)", busy: false)
+                if !self.isWorkshopDownloadActive {
+                    self.controlWindow?.workshopPanel.setStatus("工坊列表拉取失败：\(error.localizedDescription)", busy: false)
+                }
             }
         }
     }
 
     private func startWorkshopDownload(itemIDs: [String], downloadingItemID: String?, username: String, password: String?, guardCode: String?) {
-        controlWindow?.workshopPanel.setStatus("正在下载工坊物品（\(itemIDs.joined(separator: ", "))）...", busy: true, downloadingItemID: downloadingItemID)
+        let activeDownloadID = downloadingItemID ?? itemIDs.first
+        isWorkshopDownloadActive = true
+        controlWindow?.workshopPanel.setStatus("正在下载工坊物品（\(itemIDs.joined(separator: ", "))）...", busy: true, downloadingItemID: activeDownloadID)
         workshopService.ensureReadyAndDownload(
             itemIDs: itemIDs,
             username: username,
             password: password,
             guardCode: guardCode,
+            progressHandler: { [weak self] event in
+                guard let self, self.isWorkshopDownloadActive else { return }
+                switch event.kind {
+                case .stage(let statusText, let badgeText):
+                    self.controlWindow?.workshopPanel.updateDownloadStage(statusText: statusText, badgeText: badgeText)
+                case .percentage(let pct, let statusText):
+                    self.controlWindow?.workshopPanel.updateDownloadProgress(percent: pct, statusText: statusText)
+                }
+            },
             logHandler: { [weak self] line in
                 self?.controlWindow?.workshopPanel.appendLog(line)
             },
             completion: { [weak self] result in
                 guard let self else { return }
+                self.isWorkshopDownloadActive = false
                 self.refreshWorkshopEnvironmentUI()
                 switch result {
                 case .success(let dirs):
@@ -798,7 +835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 let fallbackUser = retryUser.isEmpty ? username : retryUser
                                 self.startWorkshopDownload(
                                     itemIDs: itemIDs,
-                                    downloadingItemID: downloadingItemID,
+                                    downloadingItemID: activeDownloadID,
                                     username: fallbackUser,
                                     password: nil,
                                     guardCode: nil
@@ -816,6 +853,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         )
+    }
+
+    private func autoDetectLocalSteamWorkshopDownloads() {
+        guard !isWorkshopDownloadActive else { return }
+        let fm = FileManager.default
+        let localDir = workshopService.defaultLocalWorkshopDirectory()
+        guard fm.fileExists(atPath: localDir.path) else { return }
+
+        let dirValues = try? localDir.resourceValues(forKeys: [.contentModificationDateKey])
+        let modDate = dirValues?.contentModificationDate
+        if let modDate, let lastMod = lastLocalWorkshopDirModDate, modDate == lastMod {
+            return
+        }
+
+        guard let children = try? fm.contentsOfDirectory(
+            at: localDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let existingIDs = Set(library.items.compactMap { $0.workshopItemID })
+        var readyDirs: [URL] = []
+        var hasPendingDownload = false
+
+        for subDir in children {
+            let isDir = (try? subDir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { continue }
+            let folderID = subDir.lastPathComponent
+            guard folderID.count >= 4, folderID.allSatisfy({ $0.isASCII && $0.isNumber }) else { continue }
+            if autoScannedLocalWorkshopFolders.contains(folderID) || existingIDs.contains(folderID) {
+                autoScannedLocalWorkshopFolders.insert(folderID)
+                continue
+            }
+
+            if SteamWorkshopService.isCompleteVideoWorkshopPackage(at: subDir) {
+                autoScannedLocalWorkshopFolders.insert(folderID)
+                readyDirs.append(subDir)
+                continue
+            }
+
+            let manifestURL = subDir.appendingPathComponent("project.json")
+            if let data = try? Data(contentsOf: manifestURL),
+               let manifest = try? JSONDecoder().decode(WorkshopProjectManifest.self, from: data) {
+                let typeLower = (manifest.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let ext = URL(fileURLWithPath: (manifest.file ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+                    .pathExtension.lowercased()
+                if (!typeLower.isEmpty && typeLower != "video") || !["mp4", "mov", "m4v"].contains(ext) {
+                    autoScannedLocalWorkshopFolders.insert(folderID)
+                    continue
+                }
+            }
+            hasPendingDownload = true
+        }
+
+        lastLocalWorkshopDirModDate = hasPendingDownload ? nil : modDate
+
+        if !readyDirs.isEmpty {
+            let importedReport = workshopService.scanAndImportWorkshopFolders(urls: readyDirs, into: library)
+            if !importedReport.importedItems.isEmpty {
+                controlWindow?.workshopPanel.appendLog("[自动导入] 检测到本机 Steam 下载的工坊壁纸：\(importedReport.summaryText)")
+                controlWindow?.workshopPanel.setStatus("已自动导入本机 Steam 下载的工坊壁纸：\(importedReport.importedItems.map(\.title).joined(separator: "、"))", busy: false)
+                refreshWorkshopDownloadedState()
+                if let firstImported = importedReport.importedItems.first {
+                    activateWallpaper(firstImported)
+                }
+            }
+        }
     }
 
     private func scanDefaultLocalWorkshop431960() {

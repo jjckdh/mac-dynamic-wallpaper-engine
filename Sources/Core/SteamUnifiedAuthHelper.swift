@@ -317,11 +317,16 @@ enum SteamAccountStoreParser {
     }
 
     static func stripANSIEscapes(_ input: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: "\\u{001B}\\[[0-9;]*[A-Za-z]", options: []) else {
-            return input
+        var result = input
+        if let oscRegex = try? NSRegularExpression(pattern: "\u{001B}\\][^\u{0007}\u{001B}]*(?:\u{0007}|\u{001B}\\\\)", options: []) {
+            let range = NSRange(location: 0, length: (result as NSString).length)
+            result = oscRegex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
         }
-        let range = NSRange(location: 0, length: (input as NSString).length)
-        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: "")
+        if let csiRegex = try? NSRegularExpression(pattern: "\u{001B}\\[[0-9;?]*[A-Za-z]", options: []) {
+            let range = NSRange(location: 0, length: (result as NSString).length)
+            result = csiRegex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
+        }
+        return result
     }
 
     static func isQRHalfBlockLine(_ line: String) -> Bool {
@@ -446,9 +451,12 @@ final class SteamCMWebTokenClient {
     private static let emsgClientLogon: UInt32 = 5514
     private static let emsgClientHello: UInt32 = 9805
 
-    private static let cmDirectoryURL = URL(
-        string: "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=5"
+    private static let generateAccessTokenURL = URL(
+        string: "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/"
     )!
+    private static let cmDirectoryBaseURL = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=8"
+    private static let endpointQueue = DispatchQueue(label: "cn.ncu.mdwe.cmtoken.endpointcache")
+    private static var lastWorkingEndpoint: String?
     private static let fallbackEndpoints = [
         "cmp1-iad1.steamserver.net:27017",
         "cmp1-fra1.steamserver.net:27017",
@@ -458,7 +466,8 @@ final class SteamCMWebTokenClient {
     static func generateWebAccessToken(
         steamID: UInt64,
         refreshToken: String,
-        timeout: TimeInterval = 10.0,
+        cellID: Int? = nil,
+        timeout: TimeInterval = 6.0,
         completion: @escaping (Result<(accessToken: String, renewedRefreshToken: String?), Error>) -> Void
     ) {
         let cleanToken = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -471,21 +480,112 @@ final class SteamCMWebTokenClient {
             return
         }
 
-        fetchCMEndpoints { endpoints in
-            let candidates = Array((endpoints.isEmpty ? Self.fallbackEndpoints : endpoints).prefix(4))
-            Self.tryConnectEndpoints(
-                candidates,
-                index: 0,
-                steamID: steamID,
-                refreshToken: cleanToken,
-                timeout: timeout,
-                completion: completion
-            )
+        requestAccessTokenViaHTTPS(steamID: steamID, refreshToken: cleanToken) { httpsResult in
+            switch httpsResult {
+            case .success(let pair):
+                completion(.success(pair))
+            case .failure(let err):
+                let nsErr = err as NSError
+                if nsErr.domain == "SteamCMWebTokenClient" && [5, 63, 84, 85].contains(nsErr.code) {
+                    completion(.failure(err))
+                    return
+                }
+                Self.fetchCMEndpoints(cellID: cellID) { endpoints in
+                    var ordered: [String] = []
+                    if let cached = Self.endpointQueue.sync(execute: { Self.lastWorkingEndpoint }), !cached.isEmpty {
+                        ordered.append(cached)
+                    }
+                    for ep in (endpoints.isEmpty ? Self.fallbackEndpoints : endpoints) where !ordered.contains(ep) {
+                        ordered.append(ep)
+                    }
+                    let candidates = Array(ordered.prefix(4))
+                    Self.tryConnectEndpoints(
+                        candidates,
+                        index: 0,
+                        steamID: steamID,
+                        refreshToken: cleanToken,
+                        timeout: min(timeout, 4.5),
+                        completion: completion
+                    )
+                }
+            }
         }
     }
 
-    private static func fetchCMEndpoints(completion: @escaping ([String]) -> Void) {
-        var req = URLRequest(url: cmDirectoryURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
+    private static func requestAccessTokenViaHTTPS(
+        steamID: UInt64,
+        refreshToken: String,
+        completion: @escaping (Result<(accessToken: String, renewedRefreshToken: String?), Error>) -> Void
+    ) {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encodedToken = refreshToken.addingPercentEncoding(withAllowedCharacters: allowed) ?? refreshToken
+        let bodyText = "refresh_token=\(encodedToken)&steamid=\(steamID)&renewal_type=0"
+
+        var req = URLRequest(url: generateAccessTokenURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("https://steamcommunity.com", forHTTPHeaderField: "Referer")
+        req.httpBody = Data(bodyText.utf8)
+
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            if let error {
+                completion(.failure(error))
+                return
+            }
+            let http = response as? HTTPURLResponse
+            let headerEresult = http?.value(forHTTPHeaderField: "X-eresult").flatMap { Int($0) }
+            if let code = headerEresult, [5, 63, 84, 85].contains(code) {
+                completion(.failure(NSError(
+                    domain: "SteamCMWebTokenClient",
+                    code: code,
+                    userInfo: [NSLocalizedDescriptionKey: "Steam 登录态校验失败（EResult \(code)），请重新扫码登录"]
+                )))
+                return
+            }
+            guard let data, !data.isEmpty,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion(.failure(NSError(
+                    domain: "SteamCMWebTokenClient",
+                    code: 20,
+                    userInfo: [NSLocalizedDescriptionKey: "Steam Web API 未返回有效响应"]
+                )))
+                return
+            }
+            if let jsonEresult = (root["eresult"] as? NSNumber)?.intValue, [5, 63, 84, 85].contains(jsonEresult) {
+                completion(.failure(NSError(
+                    domain: "SteamCMWebTokenClient",
+                    code: jsonEresult,
+                    userInfo: [NSLocalizedDescriptionKey: "Steam 登录态校验失败（EResult \(jsonEresult)），请重新扫码登录"]
+                )))
+                return
+            }
+            if let resp = root["response"] as? [String: Any],
+               let accessToken = (resp["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !accessToken.isEmpty {
+                let renewed = (resp["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                completion(.success((accessToken, renewed?.isEmpty == false ? renewed : nil)))
+                return
+            }
+            completion(.failure(NSError(
+                domain: "SteamCMWebTokenClient",
+                code: 21,
+                userInfo: [NSLocalizedDescriptionKey: "Steam Web API 未返回网页访问令牌"]
+            )))
+        }.resume()
+    }
+
+    private static func fetchCMEndpoints(cellID: Int?, completion: @escaping ([String]) -> Void) {
+        var urlStr = cmDirectoryBaseURL
+        if let cid = cellID, cid > 0 {
+            urlStr += "&cellid=\(cid)"
+        }
+        guard let url = URL(string: urlStr) else {
+            completion(Self.fallbackEndpoints)
+            return
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.0)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         URLSession.shared.dataTask(with: req) { data, _, _ in
             guard let data,
@@ -650,6 +750,7 @@ final class SteamCMWebTokenClient {
                     )))
                     return
                 }
+                Self.endpointQueue.sync { Self.lastWorkingEndpoint = endpoint }
 
                 var svcHdr = Data()
                 SteamProtobufCodec.appendFixed64(field: 1, value: steamID, to: &svcHdr)

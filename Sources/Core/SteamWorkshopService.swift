@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 enum SteamWorkshopError: LocalizedError {
@@ -423,7 +424,9 @@ final class SteamWorkshopService {
             let writtenConfigs = DepotDownloaderAccountStore.persistLoginToken(
                 accountName: auth.accountName,
                 refreshToken: auth.refreshToken,
-                executablePaths: executablePaths
+                executablePaths: executablePaths,
+                expectedSteamID: tokenInfo.steamID,
+                overwriteExistingToken: true
             )
             if !writtenConfigs.isEmpty {
                 logHandler("[扫码] 已同步 DepotDownloader 本地下载登录凭据。")
@@ -451,7 +454,8 @@ final class SteamWorkshopService {
         SteamCMWebTokenClient.generateWebAccessToken(
             steamID: tokenInfo.steamID,
             refreshToken: auth.refreshToken,
-            timeout: 10.0
+            cellID: resolvedPreferredCellID(),
+            timeout: 6.0
         ) { [weak self] tokenResult in
             guard let self,
                   self.stateQueue.sync(execute: { self.qrSessionGeneration == generation }) else { return }
@@ -504,7 +508,9 @@ final class SteamWorkshopService {
         }
         SteamCMWebTokenClient.generateWebAccessToken(
             steamID: current.steamID,
-            refreshToken: current.refreshToken
+            refreshToken: current.refreshToken,
+            cellID: resolvedPreferredCellID(),
+            timeout: 6.0
         ) { [weak self] result in
             guard let self else {
                 completion(nil)
@@ -593,16 +599,233 @@ final class SteamWorkshopService {
         return false
     }
 
-    /// Parses DepotDownloader's progress lines such as ` 42.50% /path/to/item.mp4`.
-    static func parseDepotDownloaderProgress(from line: String) -> Double? {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let percentIndex = trimmed.firstIndex(of: "%") else { return nil }
-        let numberText = trimmed[..<percentIndex].trimmingCharacters(in: .whitespaces)
-        guard let value = Double(numberText), value.isFinite, (0...100).contains(value) else { return nil }
-        let remainder = trimmed[trimmed.index(after: percentIndex)...]
-            .trimmingCharacters(in: .whitespaces)
-        guard remainder.hasPrefix("/") else { return nil }
+    /// Extracts Windows Terminal / ConEmu OSC 9;4;1;<percent> progress sequences.
+    static func extractOSCProgress(from rawChunk: String) -> Double? {
+        guard let regex = try? NSRegularExpression(
+            pattern: "\u{001B}\\]9;4;1;([0-9]+(?:\\.[0-9]+)?)(?:\u{0007}|\u{001B}\\\\)",
+            options: []
+        ) else {
+            return nil
+        }
+        let nsRange = NSRange(location: 0, length: (rawChunk as NSString).length)
+        let matches = regex.matches(in: rawChunk, options: [], range: nsRange)
+        guard let last = matches.last, last.numberOfRanges >= 2,
+              let range = Range(last.range(at: 1), in: rawChunk),
+              let value = Double(rawChunk[range]),
+              value.isFinite, (0...100).contains(value) else {
+            return nil
+        }
         return value
+    }
+
+    /// Parses DepotDownloader (` 42.50% ...` / OSC 9;4) and SteamCMD (`progress: 42.50 (...)`) progress output.
+    static func parseDepotDownloaderProgress(from line: String) -> Double? {
+        if let osc = extractOSCProgress(from: line) {
+            return osc
+        }
+        let cleaned = SteamAccountStoreParser.stripANSIEscapes(line)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+
+        if let percentIndex = cleaned.firstIndex(of: "%") {
+            let rawNum = cleaned[..<percentIndex]
+                .trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: ",", with: ".")
+            if !rawNum.isEmpty,
+               rawNum.allSatisfy({ ($0.isASCII && $0.isNumber) || $0 == "." }),
+               let value = Double(rawNum),
+               value.isFinite,
+               (0...100).contains(value) {
+                let remainder = cleaned[cleaned.index(after: percentIndex)...]
+                    .trimmingCharacters(in: .whitespaces)
+                if !remainder.isEmpty {
+                    return value
+                }
+            }
+        }
+
+        if let regex = try? NSRegularExpression(
+            pattern: "progress:\\s*([0-9]+(?:[\\.,][0-9]+)?)\\s*(?:%|\\()",
+            options: [.caseInsensitive]
+        ) {
+            let nsRange = NSRange(location: 0, length: (cleaned as NSString).length)
+            if let match = regex.firstMatch(in: cleaned, options: [], range: nsRange),
+               match.numberOfRanges >= 2,
+               let range = Range(match.range(at: 1), in: cleaned) {
+                let normalized = cleaned[range].replacingOccurrences(of: ",", with: ".")
+                if let value = Double(normalized), value.isFinite, (0...100).contains(value) {
+                    return value
+                }
+            }
+        }
+        return nil
+    }
+
+    static func parseSuggestedCellID(from line: String) -> Int? {
+        let cleaned = SteamAccountStoreParser.stripANSIEscapes(line)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(
+            pattern: "Using Steam3 suggested CellID:\\s*(\\d+)",
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+        let nsRange = NSRange(location: 0, length: (cleaned as NSString).length)
+        guard let match = regex.firstMatch(in: cleaned, options: [], range: nsRange),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: cleaned),
+              let cid = Int(cleaned[range]),
+              (1...1000).contains(cid) else {
+            return nil
+        }
+        return cid
+    }
+
+    static func parseLocalSteamConfigCellID(from vdfContent: String) -> Int? {
+        guard let regex = try? NSRegularExpression(
+            pattern: "\"CellID\"\\s+\"(\\d+)\"",
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+        let nsRange = NSRange(location: 0, length: (vdfContent as NSString).length)
+        guard let match = regex.firstMatch(in: vdfContent, options: [], range: nsRange),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: vdfContent),
+              let cid = Int(vdfContent[range]),
+              (1...1000).contains(cid) else {
+            return nil
+        }
+        return cid
+    }
+
+    func resolvedPreferredCellID() -> Int? {
+        if let saved = settings.preferredCellID, (1...1000).contains(saved) {
+            return saved
+        }
+        let vdfCandidates = [
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/Steam/config/config.vdf"),
+            steamCmdDirectory.appendingPathComponent("config/config.vdf"),
+        ]
+        for candidate in vdfCandidates {
+            guard FileManager.default.fileExists(atPath: candidate.path),
+                  let content = try? String(contentsOf: candidate, encoding: .utf8),
+                  let cid = Self.parseLocalSteamConfigCellID(from: content) else {
+                continue
+            }
+            return cid
+        }
+        return nil
+    }
+
+    static func buildDepotDownloaderArguments(
+        itemID: String,
+        username: String,
+        targetDirectory: URL,
+        cellID: Int?,
+        maxDownloads: Int = 4
+    ) -> [String] {
+        var args = [
+            "-app", Self.workshopAppID,
+            "-pubfile", itemID,
+            "-username", username.trimmingCharacters(in: .whitespacesAndNewlines),
+            "-remember-password",
+            "-validate",
+            "-max-downloads", "\(maxDownloads)"
+        ]
+        if let cid = cellID, (1...1000).contains(cid) {
+            args.append(contentsOf: ["-cellid", "\(cid)"])
+        }
+        args.append(contentsOf: ["-dir", targetDirectory.path])
+        return args
+    }
+
+    /// Estimates active download progress by comparing allocated physical blocks (`st_blocks * 512`)
+    /// against pre-allocated logical size (`st_size`) via uncached `Darwin.lstat`.
+    static func estimateDirectoryDownloadProgress(in itemDir: URL, allowCompletedEstimate: Bool) -> Double? {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: itemDir,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return nil
+        }
+
+        var logicalBytes: UInt64 = 0
+        var allocatedBytes: UInt64 = 0
+        var hasSparseFile = false
+
+        for case let url as URL in enumerator {
+            let name = url.lastPathComponent
+            if name == ".DepotDownloader" {
+                enumerator.skipDescendants()
+                continue
+            }
+            if name.hasPrefix(".") {
+                continue
+            }
+            var st = stat()
+            guard Darwin.lstat(url.path, &st) == 0 else { continue }
+            guard (st.st_mode & S_IFMT) == S_IFREG else { continue }
+
+            let fileLogical = UInt64(max(0, st.st_size))
+            let fileBlocksBytes = UInt64(max(0, st.st_blocks)) &* 512
+            let fileAllocated = min(fileLogical, fileBlocksBytes)
+            if fileLogical > 0 && fileAllocated < fileLogical {
+                hasSparseFile = true
+            }
+            logicalBytes += fileLogical
+            allocatedBytes += fileAllocated
+        }
+
+        guard logicalBytes > 0 else { return nil }
+        guard hasSparseFile || (allowCompletedEstimate && logicalBytes >= 512 * 1024) else {
+            return nil
+        }
+        let ratio = (Double(allocatedBytes) / Double(logicalBytes)) * 100.0
+        return max(0, min(99.0, ratio))
+    }
+
+    /// Checks whether a local workshop package directory contains a complete native video wallpaper
+    /// (without partial/sparse preallocated files).
+    static func isCompleteVideoWorkshopPackage(at pkgDir: URL) -> Bool {
+        let fm = FileManager.default
+        let manifestURL = pkgDir.appendingPathComponent("project.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(WorkshopProjectManifest.self, from: data) else {
+            return false
+        }
+        let typeLower = (manifest.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let relFile = (manifest.file ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = URL(fileURLWithPath: relFile).pathExtension.lowercased()
+        guard (typeLower.isEmpty || typeLower == "video"),
+              ["mp4", "mov", "m4v"].contains(ext) else {
+            return false
+        }
+
+        let resolvedPkg = pkgDir.standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedVideo = pkgDir.appendingPathComponent(relFile).standardizedFileURL.resolvingSymlinksInPath()
+        let pkgPrefix = resolvedPkg.path.hasSuffix("/") ? resolvedPkg.path : (resolvedPkg.path + "/")
+        guard resolvedVideo.path.hasPrefix(pkgPrefix), fm.fileExists(atPath: resolvedVideo.path) else {
+            return false
+        }
+
+        var st = stat()
+        guard Darwin.lstat(resolvedVideo.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        let logicalBytes = UInt64(max(0, st.st_size))
+        let allocatedBytes = UInt64(max(0, st.st_blocks)) &* 512
+        guard logicalBytes > 0, allocatedBytes >= min(logicalBytes, 65_536) else {
+            return false
+        }
+        if logicalBytes > 1_048_576 && allocatedBytes &* 2 < logicalBytes {
+            return false
+        }
+        return true
     }
 
     func hasCachedSteamCredentials(for username: String? = nil) -> Bool {
@@ -845,22 +1068,91 @@ final class SteamWorkshopService {
         }
     }
 
+    private func syncAndEnsureAccountStore(execURL: URL) {
+        guard var session = self.unifiedSession, session.isValid else { return }
+        let currentExp = SteamAccountStoreParser.decodeJWTPayload(session.refreshToken)?.exp ?? .distantPast
+        var bestRefresh = session.refreshToken
+        var bestExp = currentExp
+
+        for configURL in SteamAccountStoreParser.findAllAccountConfigFiles() {
+            guard let data = try? Data(contentsOf: configURL) else { continue }
+            let tokens = SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: data)
+            for (key, token) in tokens where key.caseInsensitiveCompare(session.accountName) == .orderedSame {
+                if let jwt = SteamAccountStoreParser.decodeJWTPayload(token),
+                   jwt.steamID == session.steamID,
+                   let tokenExp = jwt.exp,
+                   tokenExp > bestExp {
+                    bestRefresh = token
+                    bestExp = tokenExp
+                }
+            }
+        }
+
+        if bestRefresh != session.refreshToken {
+            session.refreshToken = bestRefresh
+            session.savedAt = Date()
+            self.saveUnifiedSession(session)
+        }
+
+        _ = DepotDownloaderAccountStore.persistLoginToken(
+            accountName: session.accountName,
+            refreshToken: bestRefresh,
+            executablePaths: [execURL.path] + self.depotDownloaderExecutablePathCandidates(),
+            expectedSteamID: session.steamID,
+            overwriteExistingToken: false
+        )
+    }
+
     func ensureReadyAndDownload(
         itemIDs: [String],
         username: String?,
         password: String?,
         guardCode: String?,
+        progressHandler: ((WorkshopDownloadProgressEvent) -> Void)? = nil,
         logHandler: @escaping (String) -> Void,
         completion: @escaping (Result<[URL], Error>) -> Void
     ) {
+        let localRoot = defaultLocalWorkshopDirectory()
+        var cachedDirs: [URL] = []
+        var remainingIDs: [String] = []
+        for id in itemIDs {
+            let localItemDir = localRoot.appendingPathComponent(id, isDirectory: true)
+            if Self.isCompleteVideoWorkshopPackage(at: localItemDir) {
+                cachedDirs.append(localItemDir)
+                DispatchQueue.main.async {
+                    logHandler("[缓存] 检测到本机 Steam 已下载工坊物品 \(id)，直接复用本地缓存...")
+                }
+            } else {
+                remainingIDs.append(id)
+            }
+        }
+
+        if remainingIDs.isEmpty {
+            DispatchQueue.main.async {
+                progressHandler?(.percentage(100, statusText: "已复用本机 Steam 缓存，正在导入..."))
+                completion(.success(cachedDirs))
+            }
+            return
+        }
+
+        let mergedCompletion: (Result<[URL], Error>) -> Void = { result in
+            switch result {
+            case .success(let downloadedDirs):
+                completion(.success(cachedDirs + downloadedDirs))
+            case .failure(let error):
+                completion(.failure(error))
+            }
+        }
+
         if let session = unifiedSession, session.isValid, (password?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
             if let execURL = resolveDepotDownloaderExecutable() {
                 downloadWorkshopItemsWithDepotDownloader(
                     execURL: execURL,
-                    itemIDs: itemIDs,
+                    itemIDs: remainingIDs,
                     accountName: session.accountName,
+                    progressHandler: progressHandler,
                     logHandler: logHandler,
-                    completion: completion
+                    completion: mergedCompletion
                 )
                 return
             }
@@ -870,10 +1162,11 @@ final class SteamWorkshopService {
                 case .success(let execURL):
                     self.downloadWorkshopItemsWithDepotDownloader(
                         execURL: execURL,
-                        itemIDs: itemIDs,
+                        itemIDs: remainingIDs,
                         accountName: session.accountName,
+                        progressHandler: progressHandler,
                         logHandler: logHandler,
-                        completion: completion
+                        completion: mergedCompletion
                     )
                 case .failure(let error):
                     completion(.failure(error))
@@ -895,12 +1188,13 @@ final class SteamWorkshopService {
 
         if resolveSteamCmdExecutable() != nil {
             downloadWorkshopItems(
-                itemIDs: itemIDs,
+                itemIDs: remainingIDs,
                 username: effectiveUser,
                 password: effectivePW,
                 guardCode: guardCode,
+                progressHandler: progressHandler,
                 logHandler: logHandler,
-                completion: completion
+                completion: mergedCompletion
             )
             return
         }
@@ -910,12 +1204,13 @@ final class SteamWorkshopService {
             switch result {
             case .success:
                 self.downloadWorkshopItems(
-                    itemIDs: itemIDs,
+                    itemIDs: remainingIDs,
                     username: effectiveUser,
                     password: effectivePW,
                     guardCode: guardCode,
+                    progressHandler: progressHandler,
                     logHandler: logHandler,
-                    completion: completion
+                    completion: mergedCompletion
                 )
             case .failure(let error):
                 completion(.failure(error))
@@ -927,6 +1222,7 @@ final class SteamWorkshopService {
         execURL: URL,
         itemIDs: [String],
         accountName: String,
+        progressHandler: ((WorkshopDownloadProgressEvent) -> Void)? = nil,
         logHandler: @escaping (String) -> Void,
         completion: @escaping (Result<[URL], Error>) -> Void
     ) {
@@ -948,53 +1244,61 @@ final class SteamWorkshopService {
                 .appendingPathComponent("steamapps/workshop/content/\(Self.workshopAppID)", isDirectory: true)
             try? fm.createDirectory(at: cacheContentRoot, withIntermediateDirectories: true)
 
-            func reseedAccountStore() {
-                guard let session = self.unifiedSession, session.isValid else { return }
-                _ = DepotDownloaderAccountStore.persistLoginToken(
-                    accountName: session.accountName,
-                    refreshToken: session.refreshToken,
-                    executablePaths: self.depotDownloaderExecutablePathCandidates()
-                )
-            }
-
-            // QR login writes account.config once. Rewrite it before every download so that
-            // DepotDownloader always sees the current refresh token (and never falls back to a
-            // password prompt because the store was missing or stale).
-            reseedAccountStore()
+            self.syncAndEnsureAccountStore(execURL: execURL)
 
             DispatchQueue.main.async {
                 logHandler("[启动] 使用扫码登录态（账号: \(cleanUser)）下载工坊物品：\(itemIDs.joined(separator: ", "))")
+                progressHandler?(.stage(statusText: "正在连接 Steam 服务器...", badgeText: "连接中"))
             }
 
             var foundDirs: [URL] = []
             var collectedTail = ""
             var lastExitCode: Int32 = 0
             let maxAttempts = 3
+            let totalItems = max(1, itemIDs.count)
 
-            for id in itemIDs {
+            let progressLock = NSLock()
+            var highestReportedPercent: Double = 0
+
+            func emitOverallPercent(_ overallPercent: Double, statusText: String?) {
+                progressLock.lock()
+                let clamped = max(0, min(100, overallPercent))
+                let shouldEmit = clamped > highestReportedPercent + 0.05 || clamped >= 100
+                if shouldEmit {
+                    highestReportedPercent = max(highestReportedPercent, clamped)
+                }
+                let latest = highestReportedPercent
+                progressLock.unlock()
+                guard shouldEmit else { return }
+                DispatchQueue.main.async {
+                    progressHandler?(.percentage(latest, statusText: statusText))
+                }
+            }
+
+            for (itemIndex, id) in itemIDs.enumerated() {
                 let cacheItemDir = cacheContentRoot.appendingPathComponent(id, isDirectory: true)
                 try? fm.createDirectory(at: cacheItemDir, withIntermediateDirectories: true)
 
                 for attempt in 1...maxAttempts {
                     if attempt > 1 {
-                        reseedAccountStore()
+                        self.syncAndEnsureAccountStore(execURL: execURL)
                         DispatchQueue.main.async {
                             logHandler("[重试] 下载未完成，正在进行第 \(attempt)/\(maxAttempts) 次尝试（已下载的分块会先校验再复用）...")
+                            progressHandler?(.stage(statusText: "正在重连 Steam 服务器（第 \(attempt)/\(maxAttempts) 次）...", badgeText: "重连中"))
                         }
                     }
                     collectedTail = ""
 
+                    let attemptCellID = (attempt < maxAttempts) ? self.resolvedPreferredCellID() : nil
                     let proc = Process()
                     proc.executableURL = execURL
-                    proc.arguments = [
-                        "-app", Self.workshopAppID,
-                        "-pubfile", id,
-                        "-username", cleanUser,
-                        "-remember-password",
-                        "-validate",
-                        "-max-downloads", "4",
-                        "-dir", cacheItemDir.path
-                    ]
+                    proc.arguments = Self.buildDepotDownloaderArguments(
+                        itemID: id,
+                        username: cleanUser,
+                        targetDirectory: cacheItemDir,
+                        cellID: attemptCellID,
+                        maxDownloads: 4
+                    )
                     proc.currentDirectoryURL = self.depotDownloaderHomeDirectory
                     proc.environment = self.depotDownloaderEnvironment()
                     proc.standardInput = FileHandle.nullDevice
@@ -1008,25 +1312,109 @@ final class SteamWorkshopService {
                         self.activeProcess = proc
                     }
 
-                    outPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let stateLock = NSLock()
+                    var sawDownloadingPhase = false
+                    var sawItemPercent = false
+
+                    let diskTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    diskTimer.schedule(deadline: .now() + 0.35, repeating: 0.35)
+                    diskTimer.setEventHandler {
+                        stateLock.lock()
+                        let inDownloadPhase = sawDownloadingPhase
+                        stateLock.unlock()
+                        if let itemPct = Self.estimateDirectoryDownloadProgress(
+                            in: cacheItemDir,
+                            allowCompletedEstimate: inDownloadPhase
+                        ) {
+                            stateLock.lock()
+                            sawItemPercent = true
+                            stateLock.unlock()
+                            let overall = (Double(itemIndex) + itemPct / 100.0) / Double(totalItems) * 100.0
+                            emitOverallPercent(overall, statusText: "正在下载壁纸数据（物品 \(id)）...")
+                        }
+                    }
+                    diskTimer.resume()
+
+                    outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
                         let data = handle.availableData
                         guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-                        let lines = chunk.components(separatedBy: .newlines)
+
+                        if let oscPct = Self.extractOSCProgress(from: chunk) {
+                            stateLock.lock()
+                            sawItemPercent = true
+                            sawDownloadingPhase = true
+                            stateLock.unlock()
+                            let overall = (Double(itemIndex) + oscPct / 100.0) / Double(totalItems) * 100.0
+                            emitOverallPercent(overall, statusText: "正在下载壁纸数据（物品 \(id)）...")
+                        }
+
+                        let rawLines = chunk.components(separatedBy: .newlines)
+                        let lines = rawLines
                             .map { SteamAccountStoreParser.stripANSIEscapes($0).trimmingCharacters(in: .whitespacesAndNewlines) }
                             .filter { !$0.isEmpty }
-                        if !lines.isEmpty {
-                            collectedTail = (collectedTail + "\n" + lines.joined(separator: "\n")).suffix(2000).description
-                            let sawChunkTimeout = lines.contains {
-                                $0.contains("Connection timeout downloading chunk")
-                                    || $0.contains("Connection timeout downloading depot manifest")
+                        guard !lines.isEmpty else { return }
+
+                        collectedTail = (collectedTail + "\n" + lines.joined(separator: "\n")).suffix(2000).description
+                        let sawChunkTimeout = lines.contains {
+                            $0.contains("Connection timeout downloading chunk")
+                                || $0.contains("Connection timeout downloading depot manifest")
+                        }
+
+                        for line in lines {
+                            if let suggestedCID = Self.parseSuggestedCellID(from: line) {
+                                DispatchQueue.main.async {
+                                    guard let self else { return }
+                                    if self.settings.preferredCellID != suggestedCID {
+                                        self.settings.preferredCellID = suggestedCID
+                                        self.saveSettings()
+                                    }
+                                }
                             }
-                            DispatchQueue.main.async {
-                                for line in lines {
-                                    logHandler(line)
+                            if let pct = Self.parseDepotDownloaderProgress(from: line) {
+                                stateLock.lock()
+                                sawItemPercent = true
+                                sawDownloadingPhase = true
+                                stateLock.unlock()
+                                let overall = (Double(itemIndex) + pct / 100.0) / Double(totalItems) * 100.0
+                                emitOverallPercent(overall, statusText: "正在下载壁纸数据（物品 \(id)）...")
+                                continue
+                            }
+
+                            let lower = line.lowercased()
+                            if lower.contains("connecting to steam3") || lower.contains("retrying steam3") {
+                                DispatchQueue.main.async {
+                                    progressHandler?(.stage(statusText: "正在连接 Steam 节点...", badgeText: "连接中"))
                                 }
-                                if sawChunkTimeout {
-                                    logHandler("[网络] Steam 内容服务器响应超时，DepotDownloader 正在自动重试该分块...")
+                            } else if lower.contains("logging in") || lower.contains("waiting for user info") {
+                                DispatchQueue.main.async {
+                                    progressHandler?(.stage(statusText: "正在验证 Steam 登录凭证...", badgeText: "验证中"))
                                 }
+                            } else if lower.contains("using steam3 suggested cellid")
+                                || lower.contains("got appinfo")
+                                || lower.contains("got depot key")
+                                || lower.contains("downloading depot") {
+                                DispatchQueue.main.async {
+                                    progressHandler?(.stage(statusText: "账号验证通过，正在获取壁纸清单...", badgeText: "准备中"))
+                                }
+                            } else if lower.contains("pre-allocating") || lower.contains("downloading item") {
+                                stateLock.lock()
+                                sawDownloadingPhase = true
+                                let alreadyPercent = sawItemPercent
+                                stateLock.unlock()
+                                if !alreadyPercent {
+                                    DispatchQueue.main.async {
+                                        progressHandler?(.stage(statusText: "已连接 Steam CDN，正在下载壁纸数据...", badgeText: "0%"))
+                                    }
+                                }
+                            }
+                        }
+
+                        DispatchQueue.main.async {
+                            for line in lines {
+                                logHandler(line)
+                            }
+                            if sawChunkTimeout {
+                                logHandler("[网络] Steam 内容服务器响应超时，DepotDownloader 正在自动重试该分块...")
                             }
                         }
                     }
@@ -1035,12 +1423,14 @@ final class SteamWorkshopService {
                         try proc.run()
                         proc.waitUntilExit()
                     } catch {
+                        diskTimer.cancel()
                         outPipe.fileHandleForReading.readabilityHandler = nil
                         self.stateQueue.sync { self.activeProcess = nil }
                         DispatchQueue.main.async { completion(.failure(error)) }
                         return
                     }
 
+                    diskTimer.cancel()
                     outPipe.fileHandleForReading.readabilityHandler = nil
                     lastExitCode = proc.terminationStatus
                     let wasCancelled = self.stateQueue.sync { () -> Bool in
@@ -1057,6 +1447,8 @@ final class SteamWorkshopService {
                     let hasProject = dirEntries.contains("project.json")
                     let hasFiles = dirEntries.contains { $0 != ".DepotDownloader" && $0 != ".DS_Store" }
                     if lastExitCode == 0 && (hasProject || hasFiles) {
+                        let doneOverall = (Double(itemIndex + 1) / Double(totalItems)) * 100.0
+                        emitOverallPercent(doneOverall, statusText: "物品 \(id) 下载完成")
                         foundDirs.append(cacheItemDir)
                         break
                     }
@@ -1177,6 +1569,7 @@ final class SteamWorkshopService {
         username: String,
         password: String?,
         guardCode: String?,
+        progressHandler: ((WorkshopDownloadProgressEvent) -> Void)? = nil,
         logHandler: @escaping (String) -> Void,
         completion: @escaping (Result<[URL], Error>) -> Void
     ) {
@@ -1255,9 +1648,13 @@ final class SteamWorkshopService {
                 let lines = safe.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
                 if !lines.isEmpty {
                     collectedTail = (collectedTail + "\n" + lines.joined(separator: "\n")).suffix(2000).description
+                    let parsedPct = lines.compactMap { Self.parseDepotDownloaderProgress(from: $0) }.last
                     DispatchQueue.main.async {
                         for line in lines {
                             logHandler(line)
+                        }
+                        if let pct = parsedPct {
+                            progressHandler?(.percentage(pct, statusText: nil))
                         }
                     }
                 }

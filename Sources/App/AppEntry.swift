@@ -325,9 +325,18 @@ private enum SelfTestRunner {
         try assertTrue(
             SteamWorkshopService.parseDepotDownloaderProgress(from: "  42.50% /tmp/aurora.mp4") == 42.5
                 && SteamWorkshopService.parseDepotDownloaderProgress(from: "100.00% /tmp/aurora.mp4") == 100
+                && SteamWorkshopService.parseDepotDownloaderProgress(from: "  18.75% videos/loop.mp4") == 18.75
+                && SteamWorkshopService.parseDepotDownloaderProgress(from: "  42,50% aurora.mp4") == 42.5
+                && SteamWorkshopService.parseDepotDownloaderProgress(from: "\u{001B}]9;4;1;68\u{0007}") == 68.0
+                && SteamWorkshopService.parseDepotDownloaderProgress(from: "Update state (0x61) downloading, progress: 75.25 (1234 / 5678)") == 75.25
                 && SteamWorkshopService.parseDepotDownloaderProgress(from: "Connecting to Steam3...") == nil
                 && SteamWorkshopService.parseDepotDownloaderProgress(from: "Connection timeout downloading chunk abc") == nil,
             "DepotDownloader 下载进度行解析异常"
+        )
+        try assertTrue(
+            SteamAccountStoreParser.stripANSIEscapes("\u{001B}]9;4;1;68\u{0007} 68.00% /tmp/a.mp4\u{001B}[0m")
+                .trimmingCharacters(in: .whitespacesAndNewlines) == "68.00% /tmp/a.mp4",
+            "OSC 9;4 与 CSI ANSI 转义清理异常"
         )
 
         let loginArgsCached = SteamWorkshopService.buildLoginVerifyArguments(username: "tester_account", password: nil, guardCode: nil)
@@ -723,6 +732,120 @@ private enum SelfTestRunner {
                 && service.settings.steamUsername.isEmpty,
             "退出统一登录态清理失败"
         )
+
+        // Verify account.config merge preserves Field 2 (ContentServerPenalty) and Field 5 (GuardData)
+        // and does not overwrite valid existing JWT when overwriteExistingToken is false
+        var baseStoreRaw = Data()
+        var penaltyEntry = Data()
+        SteamProtobufCodec.appendUInt32(field: 1, value: 42, to: &penaltyEntry)
+        SteamProtobufCodec.appendBytes(field: 2, value: penaltyEntry, to: &baseStoreRaw)
+        var loginEntry = Data()
+        SteamProtobufCodec.appendString(field: 1, value: "steam_demo_user", to: &loginEntry)
+        SteamProtobufCodec.appendString(field: 2, value: mockJWT, to: &loginEntry)
+        SteamProtobufCodec.appendBytes(field: 4, value: loginEntry, to: &baseStoreRaw)
+        var guardEntry = Data()
+        SteamProtobufCodec.appendString(field: 1, value: "steam_demo_user", to: &guardEntry)
+        SteamProtobufCodec.appendString(field: 2, value: "guard_blob_value", to: &guardEntry)
+        SteamProtobufCodec.appendBytes(field: 5, value: guardEntry, to: &baseStoreRaw)
+
+        if let baseCompressed = SteamCompressionHelper.deflateRaw(baseStoreRaw) {
+            if let untouched = DepotDownloaderAccountStore.mergeAccountConfigData(
+                existingData: baseCompressed,
+                accountName: "steam_demo_user",
+                refreshToken: "different_token",
+                expectedSteamID: 76561198000000001,
+                overwriteExistingToken: false
+            ) {
+                try assertTrue(!untouched.didChange && untouched.data == baseCompressed, "已有有效 JWT 且未要求覆盖时不应重写 account.config")
+            } else {
+                try assertTrue(false, "mergeAccountConfigData 返回 nil")
+            }
+
+            if let updated = DepotDownloaderAccountStore.mergeAccountConfigData(
+                existingData: baseCompressed,
+                accountName: "steam_demo_user",
+                refreshToken: "rotated_refresh_token",
+                expectedSteamID: 76561198000000001,
+                overwriteExistingToken: true
+            ),
+               let inflated = SteamCompressionHelper.inflateRawDeflate(updated.data) {
+                let fields = SteamProtobufCodec.parseFields(from: inflated)
+                let hasPenalty = fields.contains { $0.field == 2 && $0.wireType == 2 }
+                let hasGuard = fields.contains { $0.field == 5 && $0.wireType == 2 }
+                let tokens = SteamAccountStoreParser.parseLoginTokens(fromAccountConfigData: updated.data)
+                try assertTrue(
+                    updated.didChange && hasPenalty && hasGuard && tokens["steam_demo_user"] == "rotated_refresh_token",
+                    "account.config 合并写入应保留 ContentServerPenalty 与 GuardData"
+                )
+            } else {
+                try assertTrue(false, "mergeAccountConfigData 合并更新失败")
+            }
+        } else {
+            try assertTrue(false, "account.config 构造压缩失败")
+        }
+
+        // Verify sparse disk progress estimation via Darwin.lstat
+        // APFS keeps files >= 32MB sparse after partial writes from offset 0.
+        let sparseDir = tmpRoot.appendingPathComponent("sparse_progress_test", isDirectory: true)
+        try FileManager.default.createDirectory(at: sparseDir, withIntermediateDirectories: true)
+        let sparseFile = sparseDir.appendingPathComponent("video.mp4")
+        FileManager.default.createFile(atPath: sparseFile.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: sparseFile)
+        try fh.truncate(atOffset: 32 * 1024 * 1024)
+        let p0 = SteamWorkshopService.estimateDirectoryDownloadProgress(in: sparseDir, allowCompletedEstimate: false)
+        try assertTrue(p0 != nil && p0! < 1.0, "预分配 32MB 稀疏文件初始进度应接近 0%: \(String(describing: p0))")
+        try fh.seek(toOffset: 0)
+        try fh.write(contentsOf: Data(repeating: 0xAB, count: 8 * 1024 * 1024))
+        try fh.synchronize()
+        let p25 = SteamWorkshopService.estimateDirectoryDownloadProgress(in: sparseDir, allowCompletedEstimate: false)
+        try assertTrue(p25 != nil && p25! >= 20.0 && p25! <= 30.0, "写入 8MB/32MB 稀疏文件进度应在 25% 左右: \(String(describing: p25))")
+        let fillChunk = Data(repeating: 0xCD, count: 8 * 1024 * 1024)
+        for blockOffsetMB in [8, 16, 24] {
+            try fh.seek(toOffset: UInt64(blockOffsetMB * 1024 * 1024))
+            try fh.write(contentsOf: fillChunk)
+        }
+        try fh.synchronize()
+        try fh.close()
+        let p99 = SteamWorkshopService.estimateDirectoryDownloadProgress(in: sparseDir, allowCompletedEstimate: true)
+        try assertTrue(p99 == 99.0, "完整写入文件后进度估算应封顶为 99%: \(String(describing: p99))")
+
+        // Verify CellID parsing, DepotDownloader args builder & local complete package check
+        try assertTrue(
+            SteamWorkshopService.parseSuggestedCellID(from: "Using Steam3 suggested CellID: 47") == 47
+                && SteamWorkshopService.parseSuggestedCellID(from: "Connecting to Steam3...") == nil,
+            "Steam3 CellID 解析异常"
+        )
+        let sampleVDF = """
+        "InstallConfigStore"
+        {
+            "Software"
+            {
+                "Valve"
+                {
+                    "Steam"
+                    {
+                        "CellID"        "48"
+                    }
+                }
+            }
+        }
+        """
+        try assertTrue(SteamWorkshopService.parseLocalSteamConfigCellID(from: sampleVDF) == 48, "config.vdf CellID 解析异常")
+        let ddWithCell = SteamWorkshopService.buildDepotDownloaderArguments(
+            itemID: "2845193024",
+            username: "tester",
+            targetDirectory: sparseDir,
+            cellID: 47
+        )
+        let ddNoCell = SteamWorkshopService.buildDepotDownloaderArguments(
+            itemID: "2845193024",
+            username: "tester",
+            targetDirectory: sparseDir,
+            cellID: nil
+        )
+        try assertTrue(ddWithCell.contains("-cellid") && ddWithCell.contains("47") && !ddNoCell.contains("-cellid"), "DepotDownloader -cellid 参数构建异常")
+        try assertTrue(SteamWorkshopService.isCompleteVideoWorkshopPackage(at: validPkgDir), "完整视频工坊包判定应为 true")
+        try assertTrue(!SteamWorkshopService.isCompleteVideoWorkshopPackage(at: scenePkgDir), "Scene 类型工坊包不应判定为可用视频包")
 
         let legacyWorkshopJson = """
         {"steamUsername":"legacy_user"}
