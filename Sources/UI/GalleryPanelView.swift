@@ -4,20 +4,20 @@ import UniformTypeIdentifiers
 final class GalleryPanelView: NSView {
     enum FilterKind: Int {
         case all = 0
-        case metal = 1
-        case video = 2
-        case favorite = 3
+        case video = 1
+        case favorite = 2
     }
 
-    private let filterControl = NSSegmentedControl(labels: ["全部", "Metal 着色器", "本地视频", "收藏"], trackingMode: .selectOne, target: nil, action: nil)
+    private let filterControl = NSSegmentedControl(labels: ["全部", "本地视频", "收藏"], trackingMode: .selectOne, target: nil, action: nil)
     private let importBtn = NSButton(title: "+ 导入视频 (.mp4/.mov)", target: nil, action: nil)
     private let sampleBtn = NSButton(title: "生成示例视频", target: nil, action: nil)
     private let scrollView = NSScrollView()
     private let gridHost = FlippedContentView()
-    private let hintLabel = ThemePalette.makeSubtitle("提示：可把本地 .mp4 / .mov / .m4v 视频直接拖入窗口内自动去重导入；内置 Metal 着色器仅占极少物理内存。")
+    private let emptyLabel = NSTextField(wrappingLabelWithString: "暂无壁纸\n请前往「创意工坊」下载视频壁纸，拖入本地视频，或点击右上角「生成示例视频」。")
+    private let hintLabel = ThemePalette.makeSubtitle("提示：可拖入本地 .mp4 / .mov / .m4v 视频自动去重导入，或前往「创意工坊」一键下载视频壁纸。")
 
     private var currentItems: [WallpaperItem] = []
-    private var currentActiveID: String = ""
+    private var currentActiveID: String?
 
     var onSelectWallpaper: ((WallpaperItem) -> Void)?
     var onToggleFavorite: ((WallpaperItem) -> Void)?
@@ -41,7 +41,7 @@ final class GalleryPanelView: NSView {
     }
 
     private func setupUI() {
-        let heading = ThemePalette.makeSectionTitle("动态壁纸与着色器资源库")
+        let heading = ThemePalette.makeSectionTitle("动态视频壁纸资源库")
         hintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         filterControl.selectedSegment = 0
@@ -60,6 +60,12 @@ final class GalleryPanelView: NSView {
         sampleBtn.translatesAutoresizingMaskIntoConstraints = false
 
         gridHost.translatesAutoresizingMaskIntoConstraints = true
+
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptyLabel.font = NSFont.systemFont(ofSize: 13)
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.alignment = .center
+        emptyLabel.isHidden = true
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.hasVerticalScroller = true
@@ -80,6 +86,7 @@ final class GalleryPanelView: NSView {
         addSubview(importBtn)
         addSubview(sampleBtn)
         addSubview(scrollView)
+        addSubview(emptyLabel)
 
         NSLayoutConstraint.activate([
             heading.topAnchor.constraint(equalTo: topAnchor, constant: 18),
@@ -102,10 +109,15 @@ final class GalleryPanelView: NSView {
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+            emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: scrollView.leadingAnchor, constant: 24),
+            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: scrollView.trailingAnchor, constant: -24),
         ])
     }
 
-    func reload(items: [WallpaperItem], activeID: String) {
+    func reload(items: [WallpaperItem], activeID: String?) {
         self.currentItems = items
         self.currentActiveID = activeID
         rebuildGrid()
@@ -127,12 +139,8 @@ final class GalleryPanelView: NSView {
     private func filteredItems() -> [WallpaperItem] {
         let mode = FilterKind(rawValue: filterControl.selectedSegment) ?? .all
         switch mode {
-        case .all:
+        case .all, .video:
             return currentItems
-        case .metal:
-            return currentItems.filter { $0.kind == .metalShader }
-        case .video:
-            return currentItems.filter { $0.kind == .video }
         case .favorite:
             return currentItems.filter { $0.isFavorite }
         }
@@ -140,7 +148,15 @@ final class GalleryPanelView: NSView {
 
     private func rebuildGrid() {
         gridHost.subviews.forEach { $0.removeFromSuperview() }
-        for item in filteredItems() {
+        let items = filteredItems()
+        emptyLabel.isHidden = !items.isEmpty
+        if items.isEmpty {
+            let mode = FilterKind(rawValue: filterControl.selectedSegment) ?? .all
+            emptyLabel.stringValue = (mode == .favorite)
+                ? "暂无收藏壁纸\n点击卡片上的星标 ☆ 即可加入收藏。"
+                : "暂无壁纸\n请前往「创意工坊」下载视频壁纸，拖入本地视频，或点击右上角「生成示例视频」。"
+        }
+        for item in items {
             let card = WallpaperCardView(item: item, isSelected: item.id == currentActiveID)
             card.onSelect = { [weak self] picked in
                 self?.onSelectWallpaper?(picked)

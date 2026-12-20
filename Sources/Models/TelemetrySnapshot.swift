@@ -65,7 +65,7 @@ struct TelemetrySnapshot {
         governorState: .active,
         stateReason: "引擎初始化中",
         activeWallpaperTitle: "极光流体波纹",
-        activeRendererKind: "Metal GPU",
+        activeRendererKind: "本地视频",
         onBattery: false,
         lowPowerMode: false,
         occlusionRatio: 0.0,

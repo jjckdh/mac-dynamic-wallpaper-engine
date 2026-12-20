@@ -158,6 +158,41 @@ struct WorkshopCatalogItem: Codable, Equatable, Identifiable {
     var tagLabel: String
 }
 
+struct WorkshopItemDetail: Equatable {
+    var id: String
+    var title: String
+    var previewURL: String
+    var fileSizeBytes: UInt64
+    var subscriptions: Int
+    var favorited: Int
+    var views: Int
+    var tags: [String]
+    var descriptionText: String
+
+    var formattedFileSize: String {
+        guard fileSizeBytes > 0 else { return "未知大小" }
+        let mb = Double(fileSizeBytes) / (1024.0 * 1024.0)
+        if mb >= 1024.0 {
+            return String(format: "%.2f GB", mb / 1024.0)
+        }
+        if mb >= 1.0 {
+            return String(format: "%.1f MB", mb)
+        }
+        let kb = Double(fileSizeBytes) / 1024.0
+        return String(format: "%.0f KB", kb)
+    }
+
+    var resolutionTag: String? {
+        for tag in tags {
+            let lower = tag.lowercased()
+            if tag.contains(" x ") || lower.contains("4k") || lower.contains("1080") || lower.contains("1440") || lower.contains("ultrawide") {
+                return tag
+            }
+        }
+        return nil
+    }
+}
+
 struct WorkshopProjectManifest: Codable, Equatable {
     var title: String?
     var type: String?

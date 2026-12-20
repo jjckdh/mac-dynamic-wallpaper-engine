@@ -1,12 +1,6 @@
 import AppKit
 
 final class PlaybackOverlayPanelView: NSView {
-    private let speedSlider = NSSlider(value: 1.0, minValue: 0.2, maxValue: 2.5, target: nil, action: nil)
-    private let intensitySlider = NSSlider(value: 1.0, minValue: 0.3, maxValue: 1.8, target: nil, action: nil)
-    private let hueSlider = NSSlider(value: 0.0, minValue: -0.5, maxValue: 0.5, target: nil, action: nil)
-    private let scaleSlider = NSSlider(value: 1.0, minValue: 0.5, maxValue: 2.0, target: nil, action: nil)
-    private let resetShaderBtn = NSButton(title: "恢复默认着色参数", target: nil, action: nil)
-
     private let chkMuted = NSButton(checkboxWithTitle: "视频壁纸保持静音（推荐，降低音频通道唤醒）", target: nil, action: nil)
     private let volumeSlider = NSSlider(value: 0.0, minValue: 0.0, maxValue: 1.0, target: nil, action: nil)
     private let rateSlider = NSSlider(value: 1.0, minValue: 0.5, maxValue: 2.0, target: nil, action: nil)
@@ -24,20 +18,20 @@ final class PlaybackOverlayPanelView: NSView {
     private let nextNowBtn = NSButton(title: "立即切换下一张", target: nil, action: nil)
 
     private let saverStatusLabel = NSTextField(labelWithString: "系统屏保插件状态检测中...")
-    private let chkAutoSyncSaver = NSButton(checkboxWithTitle: "切换壁纸时自动同步当前动态壁纸/视频到系统 .saver 屏保", target: nil, action: nil)
+    private let chkAutoSyncSaver = NSButton(checkboxWithTitle: "切换壁纸时自动同步当前视频壁纸到系统 .saver 屏保", target: nil, action: nil)
     private let chkSyncLockStill = NSButton(checkboxWithTitle: "切换壁纸时自动同步高清静帧到系统原生底层墙纸", target: nil, action: nil)
     private let installSaverBtn = NSButton(title: "安装/更新系统屏保 (.saver)", target: nil, action: nil)
     private let openSaverSettingsBtn = NSButton(title: "打开系统屏保设置", target: nil, action: nil)
+    private let revealSaverBtn = NSButton(title: "在访达中定位插件", target: nil, action: nil)
     private let syncLockBtn = NSButton(title: "同步锁屏静帧", target: nil, action: nil)
 
-    private var shaderParams: ShaderParameters = .standard
     private var settings: EngineSettings = .defaultSettings
 
-    var onShaderParamsChanged: ((ShaderParameters) -> Void)?
     var onSettingsChanged: ((EngineSettings) -> Void)?
     var onNextWallpaper: (() -> Void)?
     var onInstallSystemSaver: (() -> Void)?
     var onOpenSystemSaverSettings: (() -> Void)?
+    var onRevealSystemSaver: (() -> Void)?
     var onSyncLockScreenNow: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
@@ -98,7 +92,7 @@ final class PlaybackOverlayPanelView: NSView {
     }
 
     private func setupUI() {
-        let title = ThemePalette.makeSectionTitle("实时着色器、视频播放与桌面时钟叠层")
+        let title = ThemePalette.makeSectionTitle("视频播放、桌面时钟与系统屏保")
 
         for mode in VideoFillMode.allCases {
             fillPopup.addItem(withTitle: mode.displayLabel)
@@ -127,11 +121,6 @@ final class PlaybackOverlayPanelView: NSView {
         saverStatusLabel.textColor = .secondaryLabelColor
         saverStatusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        resetShaderBtn.bezelStyle = .rounded
-        resetShaderBtn.target = self
-        resetShaderBtn.action = #selector(resetShaderDefaults)
-        resetShaderBtn.translatesAutoresizingMaskIntoConstraints = false
-
         nextNowBtn.bezelStyle = .rounded
         nextNowBtn.target = self
         nextNowBtn.action = #selector(handleNextClick)
@@ -147,18 +136,15 @@ final class PlaybackOverlayPanelView: NSView {
         openSaverSettingsBtn.action = #selector(handleOpenSaverSettingsClick)
         openSaverSettingsBtn.translatesAutoresizingMaskIntoConstraints = false
 
+        revealSaverBtn.bezelStyle = .rounded
+        revealSaverBtn.target = self
+        revealSaverBtn.action = #selector(handleRevealSaverClick)
+        revealSaverBtn.translatesAutoresizingMaskIntoConstraints = false
+
         syncLockBtn.bezelStyle = .rounded
         syncLockBtn.target = self
         syncLockBtn.action = #selector(handleSyncLockClick)
         syncLockBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        let shaderCard = makeCard(title: "Metal 着色器实时调色（无需重新编译）", rows: [
-            sliderRow(label: "流动速率:", slider: speedSlider, action: #selector(shaderSliderChanged)),
-            sliderRow(label: "色彩强度:", slider: intensitySlider, action: #selector(shaderSliderChanged)),
-            sliderRow(label: "色相偏移:", slider: hueSlider, action: #selector(shaderSliderChanged)),
-            sliderRow(label: "纹理尺度:", slider: scaleSlider, action: #selector(shaderSliderChanged)),
-            resetShaderBtn,
-        ])
 
         let fillRow = NSStackView(views: [makeLabel("视频填充模式:"), fillPopup])
         fillRow.orientation = .horizontal
@@ -199,22 +185,29 @@ final class PlaybackOverlayPanelView: NSView {
             intRow,
         ])
 
-        let saverRow = NSStackView(views: [installSaverBtn, openSaverSettingsBtn, syncLockBtn])
-        saverRow.orientation = .horizontal
-        saverRow.alignment = .centerY
-        saverRow.spacing = 10
-        saverRow.translatesAutoresizingMaskIntoConstraints = false
+        let saverRowPrimary = NSStackView(views: [installSaverBtn, openSaverSettingsBtn])
+        saverRowPrimary.orientation = .horizontal
+        saverRowPrimary.alignment = .centerY
+        saverRowPrimary.spacing = 10
+        saverRowPrimary.translatesAutoresizingMaskIntoConstraints = false
+
+        let saverRowSecondary = NSStackView(views: [revealSaverBtn, syncLockBtn])
+        saverRowSecondary.orientation = .horizontal
+        saverRowSecondary.alignment = .centerY
+        saverRowSecondary.spacing = 10
+        saverRowSecondary.translatesAutoresizingMaskIntoConstraints = false
 
         let saverCard = makeCard(title: "macOS 系统原生屏保插件（.saver）与锁屏联动", rows: [
             saverStatusLabel,
             chkAutoSyncSaver,
             chkSyncLockStill,
-            saverRow,
+            saverRowPrimary,
+            saverRowSecondary,
         ])
 
         let docView = FlippedContentView()
         docView.translatesAutoresizingMaskIntoConstraints = false
-        let rootStack = NSStackView(views: [shaderCard, videoCard, clockCard, playlistCard, saverCard])
+        let rootStack = NSStackView(views: [videoCard, clockCard, playlistCard, saverCard])
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
         rootStack.spacing = 12
@@ -248,7 +241,6 @@ final class PlaybackOverlayPanelView: NSView {
             rootStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 4),
             rootStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -4),
             rootStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -14),
-            shaderCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             videoCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             clockCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             playlistCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
@@ -256,14 +248,8 @@ final class PlaybackOverlayPanelView: NSView {
         ])
     }
 
-    func updateValues(shader: ShaderParameters, settings: EngineSettings) {
-        self.shaderParams = shader
+    func updateValues(settings: EngineSettings) {
         self.settings = settings
-
-        speedSlider.doubleValue = shader.speed
-        intensitySlider.doubleValue = shader.intensity
-        hueSlider.doubleValue = shader.colorShift
-        scaleSlider.doubleValue = shader.scale
 
         chkMuted.state = settings.playback.muted ? .on : .off
         volumeSlider.floatValue = settings.playback.volume
@@ -308,22 +294,6 @@ final class PlaybackOverlayPanelView: NSView {
         }
     }
 
-    @objc private func shaderSliderChanged() {
-        shaderParams = ShaderParameters(
-            speed: speedSlider.doubleValue,
-            intensity: intensitySlider.doubleValue,
-            colorShift: hueSlider.doubleValue,
-            scale: scaleSlider.doubleValue
-        )
-        onShaderParamsChanged?(shaderParams)
-    }
-
-    @objc private func resetShaderDefaults() {
-        shaderParams = .standard
-        updateValues(shader: shaderParams, settings: settings)
-        onShaderParamsChanged?(shaderParams)
-    }
-
     @objc private func settingsControlChanged() {
         settings.playback.muted = chkMuted.state == .on
         settings.playback.volume = volumeSlider.floatValue
@@ -364,6 +334,10 @@ final class PlaybackOverlayPanelView: NSView {
 
     @objc private func handleOpenSaverSettingsClick() {
         onOpenSystemSaverSettings?()
+    }
+
+    @objc private func handleRevealSaverClick() {
+        onRevealSystemSaver?()
     }
 
     @objc private func handleSyncLockClick() {

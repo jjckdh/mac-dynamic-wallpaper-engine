@@ -15,18 +15,17 @@ final class DesktopWindowManager {
         let window: DesktopWallpaperWindow
         let screenFrame: NSRect
         let container: NSView
-        var metalView: MetalWallpaperView?
         var videoView: VideoWallpaperView?
         let clockOverlay: DesktopClockOverlay
     }
 
     private var hosts: [DisplayHost] = []
-    private var currentWallpaper: WallpaperItem
+    private var currentWallpaper: WallpaperItem?
     private var settings: EngineSettings
     private var effectiveFPS: Int
     private var isPaused: Bool = false
 
-    init(initialWallpaper: WallpaperItem, settings: EngineSettings) {
+    init(initialWallpaper: WallpaperItem?, settings: EngineSettings) {
         self.currentWallpaper = initialWallpaper
         self.settings = settings
         self.effectiveFPS = settings.powerPolicy.targetFPS
@@ -59,24 +58,16 @@ final class DesktopWindowManager {
         max(1, NSScreen.screens.count)
     }
 
-    func applyWallpaper(_ item: WallpaperItem) {
-        let kindChanged = item.kind != currentWallpaper.kind
+    func applyWallpaper(_ item: WallpaperItem?) {
         currentWallpaper = item
-        if hosts.isEmpty {
-            rebuildDesktopWindows()
+        guard item != nil else {
+            teardownAllHosts()
             return
         }
-        if kindChanged {
-            rebindRenderersInHosts()
+        if hosts.isEmpty {
+            rebuildDesktopWindows()
         } else {
             updateActiveRendererContent()
-        }
-    }
-
-    func updateShaderParams(_ params: ShaderParameters) {
-        currentWallpaper.shaderParams = params
-        for host in hosts {
-            host.metalView?.updateShaderParams(params)
         }
     }
 
@@ -86,11 +77,6 @@ final class DesktopWindowManager {
         self.isPaused = paused
 
         for host in hosts {
-            host.metalView?.applyRenderConfig(
-                fps: effectiveFPS,
-                resolutionScale: newSettings.powerPolicy.resolutionScale,
-                paused: paused
-            )
             host.videoView?.applyBufferDuration(newSettings.powerPolicy.videoBufferSeconds)
             host.videoView?.applyPlaybackConfig(newSettings.playback)
             host.videoView?.setPaused(paused)
@@ -106,11 +92,6 @@ final class DesktopWindowManager {
         self.isPaused = paused
 
         for host in hosts {
-            host.metalView?.applyRenderConfig(
-                fps: effectiveFPS,
-                resolutionScale: settings.powerPolicy.resolutionScale,
-                paused: paused
-            )
             host.videoView?.setPaused(paused)
             host.clockOverlay.updateConfig(settings.clockOverlay, paused: paused)
         }
@@ -118,12 +99,9 @@ final class DesktopWindowManager {
 
     func trimCaches() {
         autoreleasepool {
-            for host in hosts {
-                if currentWallpaper.kind == .metalShader {
-                    host.videoView?.teardown()
-                }
-            }
-            if isPaused {
+            if currentWallpaper == nil {
+                teardownAllHosts()
+            } else if isPaused {
                 rebindRenderersInHosts()
             }
         }
@@ -146,6 +124,7 @@ final class DesktopWindowManager {
     }
 
     @objc private func handleScreenChange() {
+        guard currentWallpaper != nil else { return }
         let currentFrames = NSScreen.screens.map { $0.frame }
         let existingFrames = hosts.map { $0.screenFrame }
         guard Self.shouldRebuildScreens(existingFrames: existingFrames, currentFrames: currentFrames) else {
@@ -165,6 +144,7 @@ final class DesktopWindowManager {
 
     private func rebuildDesktopWindows() {
         teardownAllHosts()
+        guard currentWallpaper != nil else { return }
         let screens = NSScreen.screens
         let desktopLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) - 1)
 
@@ -202,7 +182,6 @@ final class DesktopWindowManager {
                 window: win,
                 screenFrame: screen.frame,
                 container: container,
-                metalView: nil,
                 videoView: nil,
                 clockOverlay: clock
             )
@@ -218,10 +197,6 @@ final class DesktopWindowManager {
 
     private func rebindRenderersInHosts() {
         for idx in hosts.indices {
-            hosts[idx].metalView?.teardown()
-            hosts[idx].metalView?.removeFromSuperview()
-            hosts[idx].metalView = nil
-
             hosts[idx].videoView?.teardown()
             hosts[idx].videoView?.removeFromSuperview()
             hosts[idx].videoView = nil
@@ -235,59 +210,35 @@ final class DesktopWindowManager {
 
     private func attachRenderer(to host: inout DisplayHost) {
         let bounds = host.container.bounds
-        switch currentWallpaper.kind {
-        case .metalShader:
-            let mv = MetalWallpaperView(frame: bounds)
-            mv.autoresizingMask = [.width, .height]
-            mv.applyPreset(currentWallpaper.shaderPreset ?? .aurora, params: currentWallpaper.shaderParams)
-            mv.applyRenderConfig(
-                fps: effectiveFPS,
-                resolutionScale: settings.powerPolicy.resolutionScale,
+        let vv = VideoWallpaperView(frame: bounds)
+        vv.autoresizingMask = [.width, .height]
+        if let path = currentWallpaper?.videoPath, FileManager.default.fileExists(atPath: path) {
+            vv.loadVideo(
+                path: path,
+                bufferSeconds: settings.powerPolicy.videoBufferSeconds,
+                playback: settings.playback,
                 paused: isPaused
             )
-            host.container.addSubview(mv)
-            host.metalView = mv
+        }
+        host.container.addSubview(vv)
+        host.videoView = vv
+    }
 
-        case .video:
-            let vv = VideoWallpaperView(frame: bounds)
-            vv.autoresizingMask = [.width, .height]
-            if let path = currentWallpaper.videoPath, FileManager.default.fileExists(atPath: path) {
-                vv.loadVideo(
+    private func updateActiveRendererContent() {
+        for host in hosts {
+            if let path = currentWallpaper?.videoPath, FileManager.default.fileExists(atPath: path) {
+                host.videoView?.loadVideo(
                     path: path,
                     bufferSeconds: settings.powerPolicy.videoBufferSeconds,
                     playback: settings.playback,
                     paused: isPaused
                 )
             }
-            host.container.addSubview(vv)
-            host.videoView = vv
-        }
-    }
-
-    private func updateActiveRendererContent() {
-        for host in hosts {
-            switch currentWallpaper.kind {
-            case .metalShader:
-                host.metalView?.applyPreset(
-                    currentWallpaper.shaderPreset ?? .aurora,
-                    params: currentWallpaper.shaderParams
-                )
-            case .video:
-                if let path = currentWallpaper.videoPath {
-                    host.videoView?.loadVideo(
-                        path: path,
-                        bufferSeconds: settings.powerPolicy.videoBufferSeconds,
-                        playback: settings.playback,
-                        paused: isPaused
-                    )
-                }
-            }
         }
     }
 
     private func teardownAllHosts() {
         for host in hosts {
-            host.metalView?.teardown()
             host.videoView?.teardown()
             host.window.orderOut(nil)
             host.window.close()

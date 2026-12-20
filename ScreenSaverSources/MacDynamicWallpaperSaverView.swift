@@ -4,8 +4,8 @@ import ScreenSaver
 
 @objc(MacDynamicWallpaperSaverView)
 final class MacDynamicWallpaperSaverView: ScreenSaverView {
-    private var metalView: MetalWallpaperView?
     private var videoView: VideoWallpaperView?
+    private var placeholderLabel: NSTextField?
     private var currentPayload: SharedScreenSaverPayload?
     private var configSheetWindow: NSWindow?
     private var willStopObserver: NSObjectProtocol?
@@ -33,8 +33,11 @@ final class MacDynamicWallpaperSaverView: ScreenSaverView {
 
     override func layout() {
         super.layout()
-        metalView?.frame = bounds
         videoView?.frame = bounds
+        if let label = placeholderLabel {
+            let h: CGFloat = 28
+            label.frame = NSRect(x: 24, y: (bounds.height - h) * 0.5, width: max(120, bounds.width - 48), height: h)
+        }
     }
 
     override func startAnimation() {
@@ -74,18 +77,17 @@ final class MacDynamicWallpaperSaverView: ScreenSaverView {
 
         let payload = SharedScreenSaverPayload.load()
         let activeDesc: String
-        if let p = payload {
-            let kindText = p.kind == .video ? "本地视频" : "Metal 着色器"
-            activeDesc = "当前同步画面：\(p.title)（\(kindText) · \(p.targetFPS) FPS）"
+        if let p = payload, let path = p.videoPath, FileManager.default.isReadableFile(atPath: path) {
+            activeDesc = "当前同步视频：\(p.title)"
         } else {
-            activeDesc = "当前同步画面：极光流体波纹（默认 Metal 着色器）"
+            activeDesc = "当前同步视频：尚未选择（请在主程序导入或下载视频壁纸）"
         }
 
         let statusLabel = NSTextField(labelWithString: activeDesc)
         statusLabel.frame = NSRect(x: 24, y: 142, width: 392, height: 20)
         statusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
 
-        let hintLabel = NSTextField(wrappingLabelWithString: "请在「Mac动态壁纸引擎」主窗口切换 Metal 预设或本地 4K 视频，开启自动同步后系统屏保与锁屏将实时联动最新画面。")
+        let hintLabel = NSTextField(wrappingLabelWithString: "请在「Mac动态壁纸引擎」主窗口导入本地 .mp4 / .mov / .m4v 视频或从创意工坊下载视频壁纸，开启自动同步后系统屏保与锁屏将实时联动最新画面。")
         hintLabel.frame = NSRect(x: 24, y: 74, width: 392, height: 54)
         hintLabel.font = NSFont.systemFont(ofSize: 12)
         hintLabel.textColor = .secondaryLabelColor
@@ -115,11 +117,7 @@ final class MacDynamicWallpaperSaverView: ScreenSaverView {
         currentPayload = payload
         teardownActiveRenderer()
 
-        let effectiveFPS = max(15, min(60, isPreview ? min(24, payload?.targetFPS ?? 24) : (payload?.targetFPS ?? 30)))
-        let effectiveScale = isPreview ? min(0.5, payload?.resolutionScale ?? 0.5) : (payload?.resolutionScale ?? 0.75)
-
         if let p = payload,
-           p.kind == .video,
            let path = p.videoPath,
            FileManager.default.isReadableFile(atPath: path) {
             let vv = VideoWallpaperView(frame: bounds)
@@ -141,24 +139,25 @@ final class MacDynamicWallpaperSaverView: ScreenSaverView {
             return
         }
 
-        let mv = MetalWallpaperView(frame: bounds)
-        mv.autoresizingMask = [.width, .height]
-        mv.applyPreset(payload?.shaderPreset ?? .aurora, params: payload?.shaderParams ?? .standard)
-        mv.applyRenderConfig(fps: effectiveFPS, resolutionScale: effectiveScale, paused: false)
-        addSubview(mv)
-        metalView = mv
+        let label = NSTextField(labelWithString: "Mac动态壁纸引擎 · 请在主程序中选择视频壁纸")
+        label.alignment = .center
+        label.font = NSFont.systemFont(ofSize: isPreview ? 12 : 20, weight: .medium)
+        label.textColor = NSColor.white.withAlphaComponent(0.75)
+        let h: CGFloat = 28
+        label.frame = NSRect(x: 24, y: (bounds.height - h) * 0.5, width: max(120, bounds.width - 48), height: h)
+        addSubview(label)
+        placeholderLabel = label
     }
 
     private func teardownActiveRenderer() {
-        if let mv = metalView {
-            mv.teardown()
-            mv.removeFromSuperview()
-            metalView = nil
-        }
         if let vv = videoView {
             vv.teardown()
             vv.removeFromSuperview()
             videoView = nil
+        }
+        if let label = placeholderLabel {
+            label.removeFromSuperview()
+            placeholderLabel = nil
         }
     }
 

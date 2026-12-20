@@ -1,7 +1,6 @@
 import AppKit
 import AVFoundation
 import Foundation
-import Metal
 import ScreenSaver
 import Vision
 
@@ -33,14 +32,13 @@ private enum SelfTestRunner {
 
         do {
             try testCryptoSha256()
-            try testMetalAllPresetsAndOffscreenRender()
             try testSampleVideoAndLibraryRoundtrip()
             try testPowerGovernorPolicies()
             try testPlaylistScheduler()
             testLiveMemoryFootprint()
             try testSystemScreenSaverPluginAndSync()
             try testSteamWorkshopIdParserAndPackageImport()
-            print("[总结] 全部 8 组核心自检测试通过。")
+            print("[总结] 全部 7 组核心自检测试通过。")
             return true
         } catch {
             fputs("[失败] \(error.localizedDescription)\n", stderr)
@@ -65,27 +63,7 @@ private enum SelfTestRunner {
             abcHash == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             "SHA-256 abc 校验失败"
         )
-        print("[PASS] 1/6 FIPS 180-4 SHA-256 哈希向量验证")
-    }
-
-    private static func testMetalAllPresetsAndOffscreenRender() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw NSError(domain: "SelfTest", code: 2, userInfo: [NSLocalizedDescriptionKey: "未检测到 Metal GPU 设备"])
-        }
-        _ = try device.makeLibrary(source: MetalShaderSources.librarySource, options: nil)
-
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mdwe_metal_\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        for preset in ShaderPresetId.allCases {
-            let outURL = tmpDir.appendingPathComponent("\(preset.rawValue).jpg")
-            let ok = MetalWallpaperView.writePresetThumbnail(preset: preset, to: outURL, width: 320, height: 180)
-            let attrs = try FileManager.default.attributesOfItem(atPath: outURL.path)
-            let size = (attrs[.size] as? UInt64) ?? 0
-            try assertTrue(ok && size > 1024, "Metal 着色器 \(preset.rawValue) 离屏渲染失败")
-        }
-        print("[PASS] 2/6 Metal 着色器实时编译与 5 套预设 GPU 离屏渲染验证 (设备: \(device.name))")
+        print("[PASS] 1/7 FIPS 180-4 SHA-256 哈希向量验证")
     }
 
     private static func testSampleVideoAndLibraryRoundtrip() throws {
@@ -99,7 +77,7 @@ private enum SelfTestRunner {
 
         let libDir = tmpDir.appendingPathComponent("lib_store", isDirectory: true)
         let lib1 = WallpaperLibrary(customDirectory: libDir)
-        try assertTrue(lib1.items.count == 5, "初始化默认 Metal 预设数量应为 5")
+        try assertTrue(lib1.items.isEmpty && lib1.activeWallpaper() == nil, "初始化空资源库应无内置着色器壁纸")
 
         let imported = try lib1.importVideo(from: videoURL, customTitle: "自检视频")
         try assertTrue(imported.kind == .video && imported.durationSeconds > 1.5, "导入视频时长异常")
@@ -113,11 +91,45 @@ private enum SelfTestRunner {
         }
         try assertTrue(dupBlocked, "SHA-256 重复视频拦截失败")
 
+        // Verify legacy catalog.json containing metal_shader + video entries migrates cleanly
+        let legacyCatalog: [[String: Any]] = [
+            [
+                "id": "preset-aurora",
+                "title": "极光流体波纹",
+                "subtitle": "legacy",
+                "kind": "metal_shader",
+                "shaderPreset": "aurora",
+                "sha256": "shader-aurora",
+                "thumbnailPath": "",
+                "durationSeconds": 0,
+                "resolutionText": "矢量",
+                "fileSizeBytes": 0,
+                "isFavorite": true,
+                "createdAt": 1
+            ],
+            [
+                "id": imported.id,
+                "title": imported.title,
+                "subtitle": imported.subtitle,
+                "kind": "video",
+                "videoPath": imported.videoPath ?? "",
+                "sha256": imported.sha256,
+                "thumbnailPath": imported.thumbnailPath,
+                "durationSeconds": imported.durationSeconds,
+                "resolutionText": imported.resolutionText,
+                "fileSizeBytes": imported.fileSizeBytes,
+                "isFavorite": false,
+                "createdAt": imported.createdAt
+            ]
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyCatalog)
+        try legacyData.write(to: lib1.catalogURL, options: .atomic)
+
         let lib2 = WallpaperLibrary(customDirectory: libDir)
-        try assertTrue(lib2.items.count == 6, "持久化目录重新加载数量应为 6")
+        try assertTrue(lib2.items.count == 1 && lib2.items.first?.id == imported.id, "旧版 catalog.json 应自动过滤 metal_shader 并保留视频壁纸")
         try assertTrue(lib2.removeWallpaper(id: imported.id), "删除导入视频失败")
-        try assertTrue(lib2.items.count == 5, "删除后数量应恢复为 5")
-        print("[PASS] 3/6 H.264 视频生成、AVAsset 元数据提取、SHA-256 去重与目录持久化验证")
+        try assertTrue(lib2.items.isEmpty && lib2.activeWallpaper() == nil, "删除最后一条视频后数量应为 0")
+        print("[PASS] 2/7 H.264 视频生成、AVAsset 元数据提取、SHA-256 去重与旧版 catalog 迁移验证")
     }
 
     private static func testPowerGovernorPolicies() throws {
@@ -167,15 +179,18 @@ private enum SelfTestRunner {
 
     private static func testPlaylistScheduler() throws {
         let scheduler = PlaylistScheduler(config: .defaultConfig)
-        let libDir = FileManager.default.temporaryDirectory.appendingPathComponent("mdwe_pl_\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: libDir) }
-        let lib = WallpaperLibrary(customDirectory: libDir)
-        let first = lib.items[0].id
-        let next = scheduler.selectNextID(items: lib.items, currentID: first, shuffle: false)
-        try assertTrue(next == lib.items[1].id, "顺序切换下一张异常")
-        let shuffled = scheduler.selectNextID(items: lib.items, currentID: first, shuffle: true)
+        let now = Date().timeIntervalSince1970
+        let sampleItems = [
+            WallpaperItem(id: "v1", title: "视频1", subtitle: "", kind: .video, videoPath: nil, sha256: "h1", thumbnailPath: "", durationSeconds: 5, resolutionText: "1920 × 1080", fileSizeBytes: 1024, isFavorite: false, createdAt: now),
+            WallpaperItem(id: "v2", title: "视频2", subtitle: "", kind: .video, videoPath: nil, sha256: "h2", thumbnailPath: "", durationSeconds: 5, resolutionText: "1920 × 1080", fileSizeBytes: 1024, isFavorite: false, createdAt: now),
+            WallpaperItem(id: "v3", title: "视频3", subtitle: "", kind: .video, videoPath: nil, sha256: "h3", thumbnailPath: "", durationSeconds: 5, resolutionText: "1920 × 1080", fileSizeBytes: 1024, isFavorite: false, createdAt: now),
+        ]
+        let first = sampleItems[0].id
+        let next = scheduler.selectNextID(items: sampleItems, currentID: first, shuffle: false)
+        try assertTrue(next == sampleItems[1].id, "顺序切换下一张异常")
+        let shuffled = scheduler.selectNextID(items: sampleItems, currentID: first, shuffle: true)
         try assertTrue(shuffled != nil && shuffled != first, "随机切换不应选中当前壁纸")
-        print("[PASS] 5/6 轮播调度器顺序与随机切换验证")
+        print("[PASS] 4/7 轮播调度器顺序与随机切换验证")
     }
 
     private static func testLiveMemoryFootprint() {
@@ -223,18 +238,47 @@ private enum SelfTestRunner {
         let tmpShared = tmpLib.appendingPathComponent("shared_saver", isDirectory: true)
         let tmpInstall = tmpLib.appendingPathComponent("installed_savers", isDirectory: true)
         let saverService = SystemScreenSaverService(sharedDirectory: tmpShared, installDirectory: tmpInstall)
-        let writtenPayload = try saverService.syncActiveWallpaper(item: lib.activeWallpaper(), settings: lib.settings)
+
+        // Test syncing empty state (nil)
+        let emptyPayload = try saverService.syncActiveWallpaper(item: nil, settings: lib.settings)
+        try assertTrue(emptyPayload.videoPath == nil, "空壁纸同步时 videoPath 应为空")
+
+        // Test syncing legacy saver_config.json with removed shaderPreset/metal_shader fields
+        let legacySaverJson = """
+        {
+          "kind": "metal_shader",
+          "title": "旧版极光",
+          "shaderPreset": "aurora",
+          "shaderParams": { "speed": 1.0, "intensity": 1.0, "colorShift": 0.0, "scale": 1.0 },
+          "videoPath": null,
+          "fillMode": "aspect_fill",
+          "playbackRate": 1.0,
+          "targetFPS": 30,
+          "resolutionScale": 0.75,
+          "videoBufferSeconds": 1.0,
+          "updatedAt": 12345
+        }
+        """
+        try Data(legacySaverJson.utf8).write(to: tmpShared.appendingPathComponent(SharedScreenSaverPayload.configFileName), options: .atomic)
+        let decodedLegacySaver = SharedScreenSaverPayload.load(from: tmpShared)
+        try assertTrue(decodedLegacySaver?.kind == .video && decodedLegacySaver?.title == "旧版极光", "旧版 saver_config.json 兼容解码失败")
+
+        let sampleVideo = tmpLib.appendingPathComponent("saver_sample.mp4")
+        try SampleVideoGenerator.generateAuroraLoop(to: sampleVideo, durationSeconds: 2.0, fps: 24)
+        let importedVideo = try lib.importVideo(from: sampleVideo, customTitle: "屏保测试视频")
+
+        let writtenPayload = try saverService.syncActiveWallpaper(item: importedVideo, settings: lib.settings)
         let reloadedPayload = SharedScreenSaverPayload.load(from: tmpShared)
         try assertTrue(reloadedPayload == writtenPayload, "系统屏保共享配置文件写入与读取校验失败")
 
         let tmpPng = tmpLib.appendingPathComponent("saver_plugin_preview.png")
-        try assertTrue(SystemScreenSaverService.writePluginPreviewImage(preset: .aurora, to: tmpPng, width: 640, height: 360), "系统屏保预览离线渲染失败")
+        try assertTrue(SystemScreenSaverService.writePluginPreviewImage(to: tmpPng, width: 640, height: 360), "系统屏保预览渲染失败")
 
         let syncService = LockScreenSyncService(baseDirectory: tmpLib)
-        let tmpLockStill = tmpLib.appendingPathComponent("lock_still_test.png")
+        let tmpLockStill = tmpLib.appendingPathComponent("lock_still_test.jpg")
         var exportDone = false
         var exportSuccess = false
-        syncService.exportStillFrame(for: lib.activeWallpaper(), to: tmpLockStill) { result in
+        syncService.exportStillFrame(for: importedVideo, to: tmpLockStill) { result in
             if case .success = result {
                 exportSuccess = true
             }
@@ -853,14 +897,43 @@ private enum SelfTestRunner {
         let decodedLegacySettings = try JSONDecoder().decode(WorkshopSettings.self, from: Data(legacyWorkshopJson.utf8))
         try assertTrue(decodedLegacySettings.steamUsername == "legacy_user" && decodedLegacySettings.ageFilter == .defaultFilter, "旧版 workshop_config.json 向后兼容解码异常")
 
-        // 5. Verify native WorkshopPanelView initializes & toggles cleanly without WebKit
+        // 5. Verify workshop preview detail parsing, BBCode strip & full-res URL cleanup
+        let resizedCover = "https://images.steamusercontent.com/ugc/12345/ABC/?imw=322&imh=322&ima=fit&impolicy=Letterbox&letterbox=true"
+        try assertTrue(
+            SteamWorkshopService.fullResolutionPreviewURL(from: resizedCover) == "https://images.steamusercontent.com/ugc/12345/ABC/",
+            "Steam 预览图去缩放参数失败"
+        )
+        let thumbCover = SteamWorkshopService.gridThumbnailPreviewURL(from: "https://images.steamusercontent.com/ugc/12345/ABC/")
+        try assertTrue(
+            thumbCover.contains("imw=360") && thumbCover.contains("imh=202"),
+            "Steam 网格缩略图缩放参数拼接失败: \(thumbCover)"
+        )
+        let cleanedDesc = SteamWorkshopService.stripSteamBBCode("[h1]标题[/h1]\n[b]加粗[/b] [img]https://x/a.png[/img] 内容")
+        try assertTrue(cleanedDesc.contains("标题") && cleanedDesc.contains("加粗") && !cleanedDesc.contains("[img]") && !cleanedDesc.contains("[b]"), "Steam BBCode 清理异常: \(cleanedDesc)")
+        let sampleDetailJSON = """
+        {"response":{"result":1,"resultcount":1,"publishedfiledetails":[
+          {"publishedfileid":"3854792451","result":1,"title":"流萤 &amp; 末光","file_size":"41133134","preview_url":"\(resizedCover)","subscriptions":3361,"favorited":114,"views":207,"description":"[b]4K 测试[/b]","tags":[{"tag":"Video"},{"tag":"Anime"},{"tag":"Ultrawide 2560 x 1080"}]}
+        ]}}
+        """
+        let parsedDetail = try SteamWorkshopService.parsePublishedFileDetailsResponse(Data(sampleDetailJSON.utf8))
+        try assertTrue(
+            parsedDetail.id == "3854792451"
+                && parsedDetail.title == "流萤 & 末光"
+                && parsedDetail.fileSizeBytes == 41_133_134
+                && parsedDetail.subscriptions == 3361
+                && parsedDetail.resolutionTag == "Ultrawide 2560 x 1080"
+                && parsedDetail.previewURL == "https://images.steamusercontent.com/ugc/12345/ABC/",
+            "GetPublishedFileDetails 解析异常: \(parsedDetail)"
+        )
+
+        // 6. Verify native WorkshopPanelView initializes & toggles cleanly without WebKit
         let panel = WorkshopPanelView(frame: NSRect(x: 0, y: 0, width: 920, height: 620))
         panel.updateAccountStatus(username: "steam_demo_user", steamCmdReady: true, hasCachedLogin: true)
         panel.updateAgeFilter(matureOnlyFilter)
         panel.updateCatalog(parsedCatalog, downloadedIDs: ["3854624434"], downloadedTitles: [])
         panel.setLogExpanded(true)
 
-        print("[PASS] 8/8 最小化防黑闪判定、Steam 工坊 QueryFiles 接口与 HTML 解析、workshopItemID 已下载追踪与商店视图验证")
+        print("[PASS] 7/7 最小化防黑闪判定、Steam 工坊 QueryFiles/详情预览解析、workshopItemID 已下载追踪与商店视图验证")
     }
 
     static func verifyUI(outputDir: String) -> Bool {
@@ -908,13 +981,8 @@ private enum SelfTestRunner {
             }
 
             let monitor = ResourceMonitor()
-            let presets = ShaderPresetId.allCases
-            for idx in 0..<16 {
-                if idx % 3 == 0 {
-                    let preset = presets[(idx / 3) % presets.count]
-                    _ = MetalWallpaperView.renderOffscreenImage(preset: preset, params: .standard, width: 640, height: 360, time: Float(idx) * 0.4 + 1.0)
-                }
-                RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+            for _ in 0..<8 {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
                 let m = monitor.memoryFootprintMB()
                 let c = monitor.sampleCpuPercent()
                 monitor.recordSample(memoryMB: m.physFootprintMB, cpuPercent: c)
@@ -930,30 +998,30 @@ private enum SelfTestRunner {
                 memoryMB: liveMem,
                 residentMB: finalMem.residentMB,
                 cpuPercent: liveCpu,
-                effectiveFPS: 30,
+                effectiveFPS: 0,
                 screenCount: max(1, NSScreen.screens.count),
                 governorState: .active,
-                stateReason: "桌面可见，按 30 FPS（75% 分辨率）运行",
-                activeWallpaperTitle: lib.activeWallpaper().title,
-                activeRendererKind: "Metal 着色器",
+                stateReason: "当前未选择视频壁纸（待机中）",
+                activeWallpaperTitle: "未选择壁纸",
+                activeRendererKind: "待机",
                 onBattery: pwr.onBattery,
                 lowPowerMode: pwr.lowPowerMode,
                 occlusionRatio: 0.12,
                 timestamp: Date()
             )
 
-            // 1. Light gallery (default 980x650) with native macOS window frame
+            // 1. Light gallery empty state (default 980x650) with native macOS window frame
             win.appearance = NSAppearance(named: .aqua)
             win.setContentSize(NSSize(width: 980, height: 650))
-            ctrl.galleryPanel.reload(items: lib.items, activeID: lib.activeWallpaper().id)
+            ctrl.galleryPanel.reload(items: lib.items, activeID: lib.activeWallpaper()?.id)
             ctrl.performancePanel.applyPolicy(lib.settings.powerPolicy)
-            ctrl.playbackPanel.updateValues(shader: lib.activeWallpaper().shaderParams, settings: lib.settings)
+            ctrl.playbackPanel.updateValues(settings: lib.settings)
             ctrl.updateFooterTelemetry(activeSnap, manualPaused: false)
             ctrl.performancePanel.updateTelemetry(activeSnap, samples: samples)
             ctrl.selectTab(.gallery)
             try snapView("fig01_gallery_light.png")
 
-            // 2. Import generated sample video and show 6-card gallery
+            // 2. Import generated sample video and show gallery card
             let sampleMp4 = tmpLib.appendingPathComponent("aurora_demo_loop.mp4")
             try SampleVideoGenerator.generateAuroraLoop(to: sampleMp4, durationSeconds: 2.5, fps: 24)
             let importedVideo = try lib.importVideo(from: sampleMp4, customTitle: "极光循环演示视频 (720p)")
@@ -1011,7 +1079,7 @@ private enum SelfTestRunner {
             var saverSettings = lib.settings
             saverSettings.clockOverlay.enabled = true
             saverSettings.playlist.enabled = true
-            ctrl.playbackPanel.updateValues(shader: lib.items[0].shaderParams, settings: saverSettings)
+            ctrl.playbackPanel.updateValues(settings: saverSettings)
             ctrl.playbackPanel.updateSystemSaverStatus(installed: true)
             try snapView("fig06_playback_top.png")
 
@@ -1023,17 +1091,11 @@ private enum SelfTestRunner {
             }
             try snapView("fig07_playback_bottom.png")
 
-            // 8. Real live Metal GPU offscreen frame + real DesktopClockOverlay control (no synthetic 09:42 watermark)
+            // 8. Sample video frame preview + real DesktopClockOverlay control
             let previewRect = NSRect(x: 0, y: 0, width: 1140, height: 680)
             let previewHost = NSView(frame: previewRect)
             previewHost.wantsLayer = true
-            let bgImage = MetalWallpaperView.renderOffscreenImage(
-                preset: .aurora,
-                params: .standard,
-                width: 1140,
-                height: 680,
-                time: 3.4
-            )
+            let bgImage = NSImage(contentsOfFile: importedVideo.thumbnailPath)
             let bgImageView = NSImageView(frame: previewRect)
             bgImageView.imageScaling = .scaleAxesIndependently
             bgImageView.image = bgImage

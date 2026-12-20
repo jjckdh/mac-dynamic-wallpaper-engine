@@ -4,12 +4,14 @@ final class WorkshopCardView: NSView {
     let item: WorkshopCatalogItem
     private let isDownloaded: Bool
     private let thumbView = NSView()
+    private let previewBadge = NSTextField(labelWithString: "  预览  ")
     private let badgeLabel: NSTextField
     private let titleLabel = NSTextField(labelWithString: "")
     private let subStateLabel = NSTextField(labelWithString: "")
     private let actionButton = NSButton(title: "⬇ 下载并应用", target: nil, action: nil)
 
     var onDownloadClicked: ((WorkshopCatalogItem) -> Void)?
+    var onPreviewClicked: ((WorkshopCatalogItem) -> Void)?
 
     init(item: WorkshopCatalogItem, isDownloaded: Bool, isDownloading: Bool, anyBusy: Bool) {
         self.item = item
@@ -37,6 +39,14 @@ final class WorkshopCardView: NSView {
         thumbView.layer?.cornerRadius = 8
         thumbView.layer?.masksToBounds = true
         thumbView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.75).cgColor
+
+        previewBadge.translatesAutoresizingMaskIntoConstraints = false
+        previewBadge.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        previewBadge.textColor = .white
+        previewBadge.wantsLayer = true
+        previewBadge.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.62).cgColor
+        previewBadge.layer?.cornerRadius = 5
+        thumbView.addSubview(previewBadge)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.stringValue = item.title
@@ -85,6 +95,10 @@ final class WorkshopCardView: NSView {
             thumbView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             thumbView.heightAnchor.constraint(equalToConstant: 104),
 
+            previewBadge.trailingAnchor.constraint(equalTo: thumbView.trailingAnchor, constant: -6),
+            previewBadge.bottomAnchor.constraint(equalTo: thumbView.bottomAnchor, constant: -6),
+            previewBadge.heightAnchor.constraint(equalToConstant: 18),
+
             badgeLabel.topAnchor.constraint(equalTo: thumbView.bottomAnchor, constant: 8),
             badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             badgeLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
@@ -113,6 +127,13 @@ final class WorkshopCardView: NSView {
             thumbView.layer?.contents = cgImg
         } else {
             thumbView.layer?.contents = nil
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if !actionButton.frame.contains(point) {
+            onPreviewClicked?(item)
         }
     }
 

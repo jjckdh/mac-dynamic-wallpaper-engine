@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile native Swift + Metal app bundle cleanly using only Apple system frameworks."""
+"""Compile native Swift app bundle cleanly using only Apple system frameworks."""
 
 import math
 import os
@@ -116,8 +116,6 @@ def build_saver_bundle() -> Path:
         str(SAVER_SRC_DIR / "MacDynamicWallpaperSaverView.swift"),
         str(SRC_DIR / "Models" / "WallpaperItem.swift"),
         str(SRC_DIR / "Models" / "EngineConfig.swift"),
-        str(SRC_DIR / "Renderer" / "MetalShaderSources.swift"),
-        str(SRC_DIR / "Renderer" / "MetalWallpaperView.swift"),
         str(SRC_DIR / "Renderer" / "VideoWallpaperView.swift"),
     ]
     saver_bin = BUILD_DIR / SAVER_EXEC
@@ -141,8 +139,6 @@ def build_saver_bundle() -> Path:
         "CoreMedia",
         "-framework",
         "CoreVideo",
-        "-framework",
-        "Metal",
         "-framework",
         "QuartzCore",
         "-o",
@@ -240,8 +236,6 @@ def main() -> None:
         "CoreMedia",
         "-framework",
         "CoreVideo",
-        "-framework",
-        "Metal",
         "-framework",
         "QuartzCore",
         "-framework",

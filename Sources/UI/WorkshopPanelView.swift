@@ -52,6 +52,7 @@ final class WorkshopPanelView: NSView {
     var onManageSteamAccount: (() -> Void)?
     var onReinstallDownloader: (() -> Void)?
     var onRequestPreviewImage: ((String, @escaping (NSImage?) -> Void) -> Void)?
+    var onPreviewWorkshopItem: ((WorkshopCatalogItem) -> Void)?
     var onDownloadWorkshopItems: (([WorkshopCatalogItem]) -> Void)?
     var onDownloadRawWorkshopIDs: (([String]) -> Void)?
     var onLoginSteamAccount: ((String, String, String, [String]) -> Void)?
@@ -360,7 +361,7 @@ final class WorkshopPanelView: NSView {
         let dirName = url.lastPathComponent
         let parentName = url.deletingLastPathComponent().lastPathComponent
         let compactPath = parentName.isEmpty ? dirName : ".../\(parentName)/\(dirName)"
-        hintLabel.stringValue = "工坊视频保存至：\(compactPath)（可在「工具/导入」中一键打开或更改目录）。"
+        hintLabel.stringValue = "点击任意卡片封面可预览动图/详情；工坊视频保存至：\(compactPath)（可在「工具/导入」中打开或更改）。"
     }
 
     func updateCatalog(
@@ -559,6 +560,9 @@ final class WorkshopPanelView: NSView {
             )
             card.onDownloadClicked = { [weak self] picked in
                 self?.onDownloadWorkshopItems?([picked])
+            }
+            card.onPreviewClicked = { [weak self] picked in
+                self?.onPreviewWorkshopItem?(picked)
             }
             if !item.previewImageURL.isEmpty {
                 onRequestPreviewImage?(item.previewImageURL) { [weak card] img in

@@ -145,8 +145,6 @@ struct SharedScreenSaverPayload: Codable, Equatable {
 
     var kind: WallpaperKind
     var title: String
-    var shaderPreset: ShaderPresetId
-    var shaderParams: ShaderParameters
     var videoPath: String?
     var fillMode: VideoFillMode
     var playbackRate: Float
@@ -154,6 +152,54 @@ struct SharedScreenSaverPayload: Codable, Equatable {
     var resolutionScale: Double
     var videoBufferSeconds: Double
     var updatedAt: TimeInterval
+
+    init(
+        kind: WallpaperKind = .video,
+        title: String,
+        videoPath: String?,
+        fillMode: VideoFillMode,
+        playbackRate: Float,
+        targetFPS: Int,
+        resolutionScale: Double,
+        videoBufferSeconds: Double,
+        updatedAt: TimeInterval
+    ) {
+        self.kind = kind
+        self.title = title
+        self.videoPath = videoPath
+        self.fillMode = fillMode
+        self.playbackRate = playbackRate
+        self.targetFPS = targetFPS
+        self.resolutionScale = resolutionScale
+        self.videoBufferSeconds = videoBufferSeconds
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case title
+        case videoPath
+        case fillMode
+        case playbackRate
+        case targetFPS
+        case resolutionScale
+        case videoBufferSeconds
+        case updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawKind = (try? container.decodeIfPresent(String.self, forKey: .kind)) ?? "video"
+        kind = WallpaperKind(rawValue: rawKind) ?? .video
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? "未选择视频壁纸"
+        videoPath = try container.decodeIfPresent(String.self, forKey: .videoPath)
+        fillMode = try container.decodeIfPresent(VideoFillMode.self, forKey: .fillMode) ?? .aspectFill
+        playbackRate = try container.decodeIfPresent(Float.self, forKey: .playbackRate) ?? 1.0
+        targetFPS = try container.decodeIfPresent(Int.self, forKey: .targetFPS) ?? 30
+        resolutionScale = try container.decodeIfPresent(Double.self, forKey: .resolutionScale) ?? 0.75
+        videoBufferSeconds = try container.decodeIfPresent(Double.self, forKey: .videoBufferSeconds) ?? 1.0
+        updatedAt = try container.decodeIfPresent(TimeInterval.self, forKey: .updatedAt) ?? 0
+    }
 
     static func load(from directory: URL = defaultSharedDirectory) -> SharedScreenSaverPayload? {
         let url = directory.appendingPathComponent(configFileName)
@@ -173,7 +219,7 @@ struct EngineSettings: Codable, Equatable {
     var screenSaver: ScreenSaverConfig
 
     static let defaultSettings = EngineSettings(
-        activeWallpaperId: "preset-aurora",
+        activeWallpaperId: "",
         powerPolicy: .lowMemoryDefault,
         clockOverlay: .defaultConfig,
         playlist: .defaultConfig,
@@ -199,7 +245,7 @@ struct EngineSettings: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        activeWallpaperId = try container.decodeIfPresent(String.self, forKey: .activeWallpaperId) ?? "preset-aurora"
+        activeWallpaperId = try container.decodeIfPresent(String.self, forKey: .activeWallpaperId) ?? ""
         powerPolicy = try container.decodeIfPresent(PowerPolicy.self, forKey: .powerPolicy) ?? .lowMemoryDefault
         clockOverlay = try container.decodeIfPresent(OverlayClockConfig.self, forKey: .clockOverlay) ?? .defaultConfig
         playlist = try container.decodeIfPresent(PlaylistConfig.self, forKey: .playlist) ?? .defaultConfig

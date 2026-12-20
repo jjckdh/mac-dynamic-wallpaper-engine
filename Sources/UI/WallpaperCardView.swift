@@ -18,8 +18,7 @@ final class WallpaperCardView: NSView {
     init(item: WallpaperItem, isSelected: Bool) {
         self.item = item
         self.isSelected = isSelected
-        let badgeTint = item.kind == .metalShader ? ThemePalette.tealAccent : ThemePalette.indigoAccent
-        self.badgeLabel = ThemePalette.makePillLabel(item.kind.displayLabel, tint: badgeTint)
+        self.badgeLabel = ThemePalette.makePillLabel(item.kind.displayLabel, tint: ThemePalette.indigoAccent)
         super.init(frame: NSRect(x: 0, y: 0, width: 224, height: 182))
         translatesAutoresizingMaskIntoConstraints = true
         wantsLayer = true
@@ -60,7 +59,6 @@ final class WallpaperCardView: NSView {
         deleteButton.title = "✕"
         deleteButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         deleteButton.contentTintColor = .systemRed
-        deleteButton.isHidden = item.isBuiltIn
         deleteButton.target = self
         deleteButton.action = #selector(handleDelete)
 
@@ -98,7 +96,7 @@ final class WallpaperCardView: NSView {
             deleteButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
 
             favButton.centerYAnchor.constraint(equalTo: badgeLabel.centerYAnchor),
-            favButton.trailingAnchor.constraint(equalTo: item.isBuiltIn ? trailingAnchor : deleteButton.leadingAnchor, constant: item.isBuiltIn ? -8 : -4),
+            favButton.trailingAnchor.constraint(equalTo: deleteButton.leadingAnchor, constant: -4),
 
             titleLabel.topAnchor.constraint(equalTo: badgeLabel.bottomAnchor, constant: 6),
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),

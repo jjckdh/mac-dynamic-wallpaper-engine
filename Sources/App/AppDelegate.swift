@@ -23,12 +23,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var localWorkshopWatchTimer: Timer?
     private var didBecomeActiveObserver: NSObjectProtocol?
     private var steamQRLoginController: SteamQRLoginWindowController?
+    private var workshopPreviewController: WorkshopPreviewWindowController?
     private var isWorkshopDownloadActive = false
     private var autoScannedLocalWorkshopFolders: Set<String> = []
     private var lastLocalWorkshopDirModDate: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        URLCache.shared.memoryCapacity = 2 * 1024 * 1024
+        URLCache.shared.diskCapacity = 0
 
         let targetDir = workshopService.resolvedDownloadsDirectory()
         let migratedIDs = library.migrateWorkshopVideos(to: targetDir)
@@ -105,9 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controlWindow = controller
 
         let active = library.activeWallpaper()
-        controller.galleryPanel.reload(items: library.items, activeID: active.id)
+        controller.galleryPanel.reload(items: library.items, activeID: active?.id)
         controller.performancePanel.applyPolicy(library.settings.powerPolicy)
-        controller.playbackPanel.updateValues(shader: active.shaderParams, settings: library.settings)
+        controller.playbackPanel.updateValues(settings: library.settings)
         controller.playbackPanel.updateSystemSaverStatus(installed: systemSaverService.isPluginInstalled())
         refreshWorkshopEnvironmentUI()
     }
@@ -134,6 +137,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.controlWindow?.workshopPanel.loadInitialCatalogIfNeeded()
             }
         }
+        controlWindow?.onWindowClosed = { [weak self] in
+            self?.workshopService.clearPreviewCache()
+            self?.windowManager.trimCaches()
+        }
 
         controlWindow?.galleryPanel.onSelectWallpaper = { [weak self] item in
             self?.activateWallpaper(item)
@@ -141,16 +148,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controlWindow?.galleryPanel.onToggleFavorite = { [weak self] item in
             guard let self else { return }
             self.library.toggleFavorite(id: item.id)
-            self.controlWindow?.galleryPanel.reload(items: self.library.items, activeID: self.library.activeWallpaper().id)
+            self.controlWindow?.galleryPanel.reload(items: self.library.items, activeID: self.library.activeWallpaper()?.id)
         }
         controlWindow?.galleryPanel.onDeleteWallpaper = { [weak self] item in
             guard let self else { return }
             if self.library.removeWallpaper(id: item.id) {
                 let current = self.library.activeWallpaper()
                 self.windowManager.applyWallpaper(current)
-                self.controlWindow?.galleryPanel.reload(items: self.library.items, activeID: current.id)
-                self.controlWindow?.playbackPanel.updateValues(shader: current.shaderParams, settings: self.library.settings)
+                self.controlWindow?.galleryPanel.reload(items: self.library.items, activeID: current?.id)
+                self.controlWindow?.playbackPanel.updateValues(settings: self.library.settings)
                 self.refreshWorkshopDownloadedState()
+                if self.library.settings.screenSaver.autoSyncSystemSaver {
+                    self.syncActiveWallpaperToSystemSaver()
+                }
                 self.refreshTelemetry()
             }
         }
@@ -175,16 +185,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.refreshTelemetry()
         }
         controlWindow?.performancePanel.onTrimMemory = { [weak self] in
+            self?.workshopService.clearPreviewCache()
             self?.windowManager.trimCaches()
             self?.refreshTelemetry()
         }
 
-        controlWindow?.playbackPanel.onShaderParamsChanged = { [weak self] newParams in
-            guard let self else { return }
-            let active = self.library.activeWallpaper()
-            self.library.updateShaderParams(id: active.id, params: newParams)
-            self.windowManager.updateShaderParams(newParams)
-        }
         controlWindow?.playbackPanel.onSettingsChanged = { [weak self] newSettings in
             guard let self else { return }
             self.library.settings = newSettings
@@ -208,6 +213,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controlWindow?.playbackPanel.onOpenSystemSaverSettings = { [weak self] in
             self?.systemSaverService.openSystemScreenSaverSettings()
+        }
+        controlWindow?.playbackPanel.onRevealSystemSaver = { [weak self] in
+            guard let self else { return }
+            if !self.systemSaverService.isPluginInstalled() {
+                _ = try? self.systemSaverService.installOrUpdatePlugin()
+                self.controlWindow?.playbackPanel.updateSystemSaverStatus(installed: self.systemSaverService.isPluginInstalled())
+            }
+            self.systemSaverService.revealInstalledPluginInFinder()
         }
         controlWindow?.playbackPanel.onSyncLockScreenNow = { [weak self] in
             self?.syncCurrentWallpaperToLockScreen(showAlert: true)
@@ -235,6 +248,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controlWindow?.workshopPanel.onRequestPreviewImage = { [weak self] urlString, completion in
             self?.workshopService.loadPreviewImage(from: urlString, completion: completion)
+        }
+        controlWindow?.workshopPanel.onPreviewWorkshopItem = { [weak self] item in
+            self?.openWorkshopPreviewWindow(for: item)
         }
         controlWindow?.workshopPanel.onDownloadWorkshopItems = { [weak self] items in
             guard let self, let first = items.first else { return }
@@ -317,12 +333,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controlWindow?.window?.makeKeyAndOrderFront(nil)
     }
 
+    private func openWorkshopPreviewWindow(for item: WorkshopCatalogItem) {
+        workshopPreviewController?.close()
+        workshopPreviewController = nil
+
+        let localMatch = library.findWallpaper(workshopItemID: item.id, title: item.title)
+        let previewCtrl = WorkshopPreviewWindowController(item: item, localWallpaper: localMatch)
+        previewCtrl.onPrimaryAction = { [weak self] pickedItem, localWallpaper in
+            guard let self else { return }
+            if let existing = localWallpaper {
+                self.activateWallpaper(existing)
+                self.controlWindow?.workshopPanel.setStatus("已切换到已下载壁纸：\(existing.title)", busy: false)
+                return
+            }
+            if let session = self.workshopService.unifiedSession, session.isValid {
+                self.startWorkshopDownload(itemIDs: [pickedItem.id], downloadingItemID: pickedItem.id, username: session.accountName, password: nil, guardCode: nil)
+            } else {
+                let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                if savedUser.isEmpty || !self.workshopService.hasCachedSteamCredentials() {
+                    self.openSteamQRLoginWindow(pendingItemIDs: [pickedItem.id])
+                } else {
+                    self.startWorkshopDownload(itemIDs: [pickedItem.id], downloadingItemID: pickedItem.id, username: savedUser, password: nil, guardCode: nil)
+                }
+            }
+        }
+        previewCtrl.onOpenExternal = { pickedItem in
+            if let url = URL(string: pickedItem.detailURL) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        previewCtrl.onClose = { [weak self, weak previewCtrl] in
+            if self?.workshopPreviewController === previewCtrl {
+                self?.workshopPreviewController = nil
+            }
+        }
+
+        workshopPreviewController = previewCtrl
+        previewCtrl.showWindow(nil)
+        previewCtrl.window?.makeKeyAndOrderFront(nil)
+
+        if localMatch == nil && !item.previewImageURL.isEmpty {
+            workshopService.loadPreviewImage(from: item.previewImageURL) { [weak previewCtrl] thumb in
+                previewCtrl?.setThumbnailPlaceholder(thumb)
+            }
+            let previewTask = workshopService.fetchRawPreviewData(from: item.previewImageURL) { [weak previewCtrl] result in
+                switch result {
+                case .success(let payload):
+                    previewCtrl?.applyPreviewData(payload.data, isAnimatedGIF: payload.isAnimatedGIF)
+                case .failure:
+                    previewCtrl?.applyPreviewFailure()
+                }
+            }
+            previewCtrl.setPreviewTask(previewTask)
+        }
+
+        let detailTask = workshopService.fetchWorkshopItemDetail(itemID: item.id) { [weak previewCtrl] result in
+            if case .success(let detail) = result {
+                previewCtrl?.applyDetail(detail)
+            }
+        }
+        previewCtrl.setDetailTask(detailTask)
+    }
+
     private func activateWallpaper(_ item: WallpaperItem) {
         library.setActiveWallpaper(id: item.id)
-        let latest = library.activeWallpaper()
+        guard let latest = library.activeWallpaper() else { return }
         windowManager.applyWallpaper(latest)
         controlWindow?.galleryPanel.reload(items: library.items, activeID: latest.id)
-        controlWindow?.playbackPanel.updateValues(shader: latest.shaderParams, settings: library.settings)
+        controlWindow?.playbackPanel.updateValues(settings: library.settings)
         if library.settings.screenSaver.autoSyncSystemSaver {
             syncActiveWallpaperToSystemSaver()
         }
@@ -348,13 +426,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let alert = NSAlert()
             alert.messageText = "系统原生屏保插件安装成功"
-            alert.informativeText = "已将 MacDynamicWallpaper.saver 安装至：\(installedURL.path)，并已同步当前壁纸。\n\n请在「系统设置 → 屏幕保护程序」的最下方选择「MacDynamicWallpaper」，锁屏时即可播放动态画面。"
+            alert.informativeText = """
+            已将 MacDynamicWallpaper.saver 安装至：\(installedURL.path)，并已同步当前壁纸与刷新系统屏保扩展缓存。
+
+            • 新版 macOS（Sonoma / Sequoia / Tahoe）：请在「系统设置 → 墙纸 → 点击右上角『屏幕保护程序…』→ 勾选『自定义』→ 滑到弹窗最下方『其他』」中选择「MacDynamicWallpaper」。
+            • 旧版 macOS：请在「系统设置 → 屏幕保护程序」滑到最下方「其他」中选择「MacDynamicWallpaper」。
+
+            提示：若安装前「系统设置」已处于打开状态且列表尚未立即刷出，按 ⌘Q 完全退出并重新打开一次「系统设置」（或点击下方「在访达中定位插件」双击一次 MacDynamicWallpaper.saver）即可。
+            """
             alert.addButton(withTitle: "打开系统屏保设置")
+            alert.addButton(withTitle: "在访达中定位插件")
             alert.addButton(withTitle: "知道了")
             alert.alertStyle = .informational
             let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] response in
                 if response == .alertFirstButtonReturn {
                     self?.systemSaverService.openSystemScreenSaverSettings()
+                } else if response == .alertSecondButtonReturn {
+                    self?.systemSaverService.revealInstalledPluginInFinder()
                 }
             }
             if let win = controlWindow?.window, win.isVisible {
@@ -376,7 +464,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncCurrentWallpaperToLockScreen(showAlert: Bool) {
-        let item = library.activeWallpaper()
+        guard let item = library.activeWallpaper() else {
+            if showAlert {
+                let alert = NSAlert()
+                alert.messageText = "请先选择视频壁纸"
+                alert.informativeText = "当前壁纸资源库为空，请先导入本地视频或从创意工坊下载后再同步锁屏静帧。"
+                alert.alertStyle = .informational
+                if let win = controlWindow?.window, win.isVisible {
+                    alert.beginSheetModal(for: win)
+                } else {
+                    alert.runModal()
+                }
+            }
+            return
+        }
         let fillMode = library.settings.playback.fillMode
         lockScreenSyncService.syncToSystemLockScreen(item: item, fillMode: fillMode) { [weak self] result in
             guard let self else { return }
@@ -434,13 +535,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func advanceToNextWallpaper() {
-        let current = library.activeWallpaper()
-        guard let nextID = playlistScheduler.selectNextID(
-            items: library.items,
-            currentID: current.id,
-            shuffle: library.settings.playlist.shuffle
-        ),
-        let nextItem = library.items.first(where: { $0.id == nextID }) else {
+        guard let current = library.activeWallpaper(),
+              let nextID = playlistScheduler.selectNextID(
+                  items: library.items,
+                  currentID: current.id,
+                  shuffle: library.settings.playlist.shuffle
+              ),
+              let nextItem = library.items.first(where: { $0.id == nextID }) else {
             return
         }
         activateWallpaper(nextItem)
@@ -958,7 +1059,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let firstImported = report.importedItems.first {
             activateWallpaper(firstImported)
         } else {
-            controlWindow?.galleryPanel.reload(items: library.items, activeID: library.activeWallpaper().id)
+            controlWindow?.galleryPanel.reload(items: library.items, activeID: library.activeWallpaper()?.id)
         }
         if showAlert {
             let alert = NSAlert()
@@ -1002,12 +1103,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             memoryMB: mem.physFootprintMB,
             residentMB: mem.residentMB,
             cpuPercent: cpu,
-            effectiveFPS: gov.evaluation.effectiveFPS,
+            effectiveFPS: active != nil ? gov.evaluation.effectiveFPS : 0,
             screenCount: windowManager.screenCount(),
             governorState: gov.evaluation.state,
-            stateReason: gov.evaluation.reason,
-            activeWallpaperTitle: active.title,
-            activeRendererKind: active.kind.displayLabel,
+            stateReason: active != nil ? gov.evaluation.reason : "当前未选择视频壁纸（待机中）",
+            activeWallpaperTitle: active?.title ?? "未选择壁纸",
+            activeRendererKind: active?.kind.displayLabel ?? "待机",
             onBattery: pwr.onBattery,
             lowPowerMode: pwr.lowPowerMode,
             occlusionRatio: gov.occlusionRatio,

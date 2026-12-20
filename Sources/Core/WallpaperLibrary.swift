@@ -60,46 +60,45 @@ final class WallpaperLibrary {
             settings = decodedSettings
         }
 
-        if let cData = try? Data(contentsOf: catalogURL),
-           let decodedItems = try? decoder.decode([WallpaperItem].self, from: cData),
-           !decodedItems.isEmpty {
-            items = decodedItems
+        var migratedLegacyEntries = false
+        if let cData = try? Data(contentsOf: catalogURL) {
+            if let rawArray = try? JSONSerialization.jsonObject(with: cData) as? [[String: Any]] {
+                var loaded: [WallpaperItem] = []
+                for entry in rawArray {
+                    if let kind = entry["kind"] as? String, kind != WallpaperKind.video.rawValue {
+                        migratedLegacyEntries = true
+                        continue
+                    }
+                    if let entryData = try? JSONSerialization.data(withJSONObject: entry),
+                       let decoded = try? decoder.decode(WallpaperItem.self, from: entryData) {
+                        loaded.append(decoded)
+                    } else {
+                        migratedLegacyEntries = true
+                    }
+                }
+                items = loaded
+            } else {
+                items = []
+            }
         } else {
-            seedBuiltInShaders()
+            items = []
             saveCatalog()
             saveSettings()
         }
 
-        if items.first(where: { $0.id == settings.activeWallpaperId }) == nil,
-           let first = items.first {
-            settings.activeWallpaperId = first.id
+        if migratedLegacyEntries {
+            saveCatalog()
         }
-    }
 
-    private func seedBuiltInShaders() {
-        let now = Date().timeIntervalSince1970
-        items = ShaderPresetId.allCases.enumerated().map { idx, preset in
-            let id = "preset-\(preset.rawValue)"
-            let thumbURL = thumbsDirectory.appendingPathComponent("\(id).jpg")
-            if !FileManager.default.fileExists(atPath: thumbURL.path) {
-                MetalWallpaperView.writePresetThumbnail(preset: preset, to: thumbURL)
+        if items.isEmpty {
+            if !settings.activeWallpaperId.isEmpty {
+                settings.activeWallpaperId = ""
+                saveSettings()
             }
-            return WallpaperItem(
-                id: id,
-                title: preset.defaultTitle,
-                subtitle: preset.defaultSubtitle,
-                kind: .metalShader,
-                shaderPreset: preset,
-                videoPath: nil,
-                sha256: "shader-\(preset.rawValue)",
-                thumbnailPath: thumbURL.path,
-                durationSeconds: 0.0,
-                resolutionText: "矢量实时自适应",
-                fileSizeBytes: 0,
-                isFavorite: idx == 0,
-                createdAt: now - Double(10 - idx),
-                shaderParams: .standard
-            )
+        } else if items.first(where: { $0.id == settings.activeWallpaperId }) == nil,
+                  let first = items.first {
+            settings.activeWallpaperId = first.id
+            saveSettings()
         }
     }
 
@@ -119,11 +118,11 @@ final class WallpaperLibrary {
         }
     }
 
-    func activeWallpaper() -> WallpaperItem {
+    func activeWallpaper() -> WallpaperItem? {
         if let match = items.first(where: { $0.id == settings.activeWallpaperId }) {
             return match
         }
-        return items[0]
+        return items.first
     }
 
     func setActiveWallpaper(id: String) {
@@ -138,19 +137,10 @@ final class WallpaperLibrary {
         saveCatalog()
     }
 
-    func updateShaderParams(id: String, params: ShaderParameters) {
-        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        items[idx].shaderParams = params
-        saveCatalog()
-    }
-
     @discardableResult
     func removeWallpaper(id: String) -> Bool {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return false }
         let removed = items[idx]
-        if removed.isBuiltIn {
-            return false
-        }
         if let videoPath = removed.videoPath {
             try? FileManager.default.removeItem(atPath: videoPath)
         }
@@ -158,8 +148,8 @@ final class WallpaperLibrary {
             try? FileManager.default.removeItem(atPath: removed.thumbnailPath)
         }
         items.remove(at: idx)
-        if settings.activeWallpaperId == id, let fallback = items.first {
-            settings.activeWallpaperId = fallback.id
+        if settings.activeWallpaperId == id {
+            settings.activeWallpaperId = items.first?.id ?? ""
             saveSettings()
         }
         saveCatalog()
@@ -269,7 +259,6 @@ final class WallpaperLibrary {
             title: cleanTitle,
             subtitle: "硬件 VideoToolbox 解码循环",
             kind: .video,
-            shaderPreset: nil,
             videoPath: dstURL.path,
             sha256: hash,
             thumbnailPath: meta.thumbnailPath,
@@ -278,7 +267,6 @@ final class WallpaperLibrary {
             fileSizeBytes: sizeBytes,
             isFavorite: false,
             createdAt: Date().timeIntervalSince1970,
-            shaderParams: .standard,
             workshopItemID: cleanWID
         )
         items.append(item)

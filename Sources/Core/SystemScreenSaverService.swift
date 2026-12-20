@@ -77,17 +77,45 @@ final class SystemScreenSaverService {
         let execURL = destination.appendingPathComponent("Contents/MacOS/MacDynamicWallpaperSaver")
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
         clearQuarantineRecursively(at: destination)
+        let now = Date()
+        try? fm.setAttributes([.modificationDate: now], ofItemAtPath: destination.path)
+        try? fm.setAttributes([.modificationDate: now], ofItemAtPath: installDirectory.path)
+        refreshSystemScreenSaverCatalog()
         return destination
     }
 
+    func revealInstalledPluginInFinder() {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: installedBundleURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([installedBundleURL])
+        } else {
+            try? fm.createDirectory(at: installDirectory, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(installDirectory)
+        }
+    }
+
+    private func refreshSystemScreenSaverCatalog() {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        proc.arguments = ["WallpaperLegacyExtension"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            // Non-fatal: older macOS versions may not have WallpaperLegacyExtension.
+        }
+    }
+
     @discardableResult
-    func syncActiveWallpaper(item: WallpaperItem, settings: EngineSettings) throws -> SharedScreenSaverPayload {
+    func syncActiveWallpaper(item: WallpaperItem?, settings: EngineSettings) throws -> SharedScreenSaverPayload {
         let fm = FileManager.default
         try fm.createDirectory(at: sharedDirectory, withIntermediateDirectories: true)
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sharedDirectory.path)
 
         var resolvedVideoPath: String? = nil
-        if item.kind == .video, let srcPath = item.videoPath, fm.fileExists(atPath: srcPath) {
+        if let item, item.kind == .video, let srcPath = item.videoPath, fm.fileExists(atPath: srcPath) {
             let srcURL = URL(fileURLWithPath: srcPath)
             let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension.lowercased()
             let hashPrefix = String(item.sha256.prefix(12))
@@ -115,10 +143,8 @@ final class SystemScreenSaverService {
         }
 
         let payload = SharedScreenSaverPayload(
-            kind: item.kind,
-            title: item.title,
-            shaderPreset: item.shaderPreset ?? .aurora,
-            shaderParams: item.shaderParams,
+            kind: .video,
+            title: item?.title ?? "未选择视频壁纸",
             videoPath: resolvedVideoPath,
             fillMode: settings.playback.fillMode,
             playbackRate: settings.playback.rate,
@@ -168,14 +194,7 @@ final class SystemScreenSaverService {
         }
     }
 
-    static func writePluginPreviewImage(preset: ShaderPresetId, to url: URL, width: Int = 1140, height: Int = 680) -> Bool {
-        let tmpRaw = FileManager.default.temporaryDirectory.appendingPathComponent("mdwe_saver_raw_\(UUID().uuidString).jpg")
-        defer { try? FileManager.default.removeItem(at: tmpRaw) }
-        guard MetalWallpaperView.writePresetThumbnail(preset: preset, to: tmpRaw, width: width, height: height),
-              let bgImage = NSImage(contentsOf: tmpRaw) else {
-            return false
-        }
-
+    static func writePluginPreviewImage(to url: URL, width: Int = 1140, height: Int = 680) -> Bool {
         let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: width,
@@ -194,7 +213,16 @@ final class SystemScreenSaverService {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = ctx
         let canvas = NSRect(x: 0, y: 0, width: width, height: height)
-        bgImage.draw(in: canvas)
+        if let gradient = NSGradient(colors: [
+            NSColor(srgbRed: 0.06, green: 0.08, blue: 0.13, alpha: 1.0),
+            NSColor(srgbRed: 0.11, green: 0.16, blue: 0.24, alpha: 1.0),
+            NSColor(srgbRed: 0.20, green: 0.13, blue: 0.11, alpha: 1.0),
+        ]) {
+            gradient.draw(in: canvas, angle: 35)
+        } else {
+            NSColor.black.setFill()
+            canvas.fill()
+        }
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center

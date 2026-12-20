@@ -1,6 +1,6 @@
 import AppKit
 
-final class ControlWindowController: NSWindowController {
+final class ControlWindowController: NSWindowController, NSWindowDelegate {
     enum TabIndex: Int {
         case gallery = 0
         case workshop = 1
@@ -23,6 +23,7 @@ final class ControlWindowController: NSWindowController {
 
     var onTogglePause: (() -> Void)?
     var onTabChanged: ((TabIndex) -> Void)?
+    var onWindowClosed: (() -> Void)?
 
     init() {
         let win = NSWindow(
@@ -37,6 +38,7 @@ final class ControlWindowController: NSWindowController {
         win.isReleasedWhenClosed = false
         win.center()
         super.init(window: win)
+        win.delegate = self
         setupLayout()
         selectTab(.gallery)
     }
@@ -54,7 +56,7 @@ final class ControlWindowController: NSWindowController {
         appBrand.translatesAutoresizingMaskIntoConstraints = false
         appBrand.font = NSFont.systemFont(ofSize: 15, weight: .bold)
 
-        let subBrand = NSTextField(labelWithString: "Swift + Metal 低功耗内核")
+        let subBrand = NSTextField(labelWithString: "Swift + VideoToolbox 低功耗内核")
         subBrand.translatesAutoresizingMaskIntoConstraints = false
         subBrand.font = NSFont.systemFont(ofSize: 11)
         subBrand.textColor = .secondaryLabelColor
@@ -217,5 +219,9 @@ final class ControlWindowController: NSWindowController {
 
     @objc private func handlePauseClicked() {
         onTogglePause?()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onWindowClosed?()
     }
 }

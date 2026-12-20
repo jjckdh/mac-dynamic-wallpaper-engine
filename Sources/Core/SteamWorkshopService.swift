@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import ImageIO
 
 enum SteamWorkshopError: LocalizedError {
     case steamCmdNotFound
@@ -62,8 +63,16 @@ final class SteamWorkshopService {
     private let injectedDownloadsDirectory: URL?
     private let previewCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 48
+        cache.countLimit = 30
         return cache
+    }()
+    private let mediaSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 15.0
+        return URLSession(configuration: cfg)
     }()
 
     init(baseDirectory: URL, preferredDownloadsDirectory: URL? = nil) {
@@ -2358,36 +2367,274 @@ final class SteamWorkshopService {
         performRequest(with: session, allowRefreshRetry: true)
     }
 
+    func clearPreviewCache() {
+        previewCache.removeAllObjects()
+        URLCache.shared.removeAllCachedResponses()
+    }
+
+    static func gridThumbnailPreviewURL(from rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed) else {
+            return trimmed
+        }
+        let host = (components.host ?? "").lowercased()
+        if host.contains("steamusercontent.com") || host.contains("steamstatic.com") {
+            let filterNames: Set<String> = ["imw", "imh", "ima", "impolicy", "imcolor", "letterbox"]
+            var items = (components.queryItems ?? []).filter { !filterNames.contains($0.name.lowercased()) }
+            items.append(contentsOf: [
+                URLQueryItem(name: "imw", value: "360"),
+                URLQueryItem(name: "imh", value: "202"),
+                URLQueryItem(name: "ima", value: "fit"),
+                URLQueryItem(name: "impolicy", value: "Letterbox"),
+                URLQueryItem(name: "imcolor", value: "#000000"),
+                URLQueryItem(name: "letterbox", value: "false"),
+            ])
+            components.queryItems = items
+            return components.url?.absoluteString ?? trimmed
+        }
+        return trimmed
+    }
+
+    private static func makeDownsampledImage(from data: Data, maxPixelSize: Int) -> NSImage? {
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+                return nil
+            }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
+                return nil
+            }
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
+    }
+
     func loadPreviewImage(from urlString: String, completion: @escaping (NSImage?) -> Void) {
         let key = urlString as NSString
         if let cached = previewCache.object(forKey: key) {
             DispatchQueue.main.async { completion(cached) }
             return
         }
-        guard let url = URL(string: urlString) else {
+        let thumbURLString = Self.gridThumbnailPreviewURL(from: urlString)
+        guard let url = URL(string: thumbURLString) else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
         if url.isFileURL {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let img = NSImage(contentsOf: url)
-                if let img {
-                    self?.previewCache.setObject(img, forKey: key)
+                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                      let img = Self.makeDownsampledImage(from: data, maxPixelSize: 448) else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
                 }
+                self?.previewCache.setObject(img, forKey: key)
                 DispatchQueue.main.async { completion(img) }
             }
             return
         }
 
-        var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15.0)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15.0)
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            guard let data, let img = NSImage(data: data) else {
+        mediaSession.dataTask(with: req) { [weak self] data, _, _ in
+            guard let data, let img = Self.makeDownsampledImage(from: data, maxPixelSize: 448) else {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
             self?.previewCache.setObject(img, forKey: key)
             DispatchQueue.main.async { completion(img) }
         }.resume()
+    }
+
+    static func fullResolutionPreviewURL(from rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed) else {
+            return trimmed
+        }
+        let host = (components.host ?? "").lowercased()
+        if host.contains("steamusercontent.com") || host.contains("steamstatic.com") {
+            let filterNames: Set<String> = ["imw", "imh", "ima", "impolicy", "imcolor", "letterbox"]
+            let remaining = (components.queryItems ?? []).filter { !filterNames.contains($0.name.lowercased()) }
+            components.queryItems = remaining.isEmpty ? nil : remaining
+            return components.url?.absoluteString ?? trimmed
+        }
+        return trimmed
+    }
+
+    static func stripSteamBBCode(_ raw: String) -> String {
+        var text = decodeHTMLEntities(raw)
+        if let imgRegex = try? NSRegularExpression(pattern: "\\[img\\].*?\\[/img\\]", options: [.caseInsensitive, .dotMatchesLineSeparators]) {
+            text = imgRegex.stringByReplacingMatches(in: text, options: [], range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
+        }
+        if let tagRegex = try? NSRegularExpression(pattern: "\\[/?[a-z0-9]+(?:=[^\\]]*)?\\]", options: [.caseInsensitive]) {
+            text = tagRegex.stringByReplacingMatches(in: text, options: [], range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
+        }
+        text = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        if let newlineRegex = try? NSRegularExpression(pattern: "\n{3,}", options: []) {
+            text = newlineRegex.stringByReplacingMatches(in: text, options: [], range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "\n\n")
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func parsePublishedFileDetailsResponse(_ data: Data) throws -> WorkshopItemDetail {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let response = root["response"] as? [String: Any],
+              let details = response["publishedfiledetails"] as? [[String: Any]],
+              let first = details.first else {
+            throw NSError(
+                domain: "SteamWorkshopService",
+                code: 40,
+                userInfo: [NSLocalizedDescriptionKey: "无法解析 Steam 创意工坊详情响应"]
+            )
+        }
+        if let result = (first["result"] as? NSNumber)?.intValue, result != 1 {
+            throw NSError(
+                domain: "SteamWorkshopService",
+                code: 41,
+                userInfo: [NSLocalizedDescriptionKey: "Steam 创意工坊条目暂不可访问（EResult \(result)）"]
+            )
+        }
+
+        let id: String
+        if let str = first["publishedfileid"] as? String {
+            id = str
+        } else if let num = first["publishedfileid"] as? NSNumber {
+            id = num.stringValue
+        } else {
+            throw NSError(
+                domain: "SteamWorkshopService",
+                code: 42,
+                userInfo: [NSLocalizedDescriptionKey: "详情响应缺少 publishedfileid"]
+            )
+        }
+
+        let title = decodeHTMLEntities((first["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        let previewURL = (first["preview_url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let fileSize: UInt64
+        if let szStr = first["file_size"] as? String, let parsed = UInt64(szStr) {
+            fileSize = parsed
+        } else if let szNum = first["file_size"] as? NSNumber {
+            fileSize = szNum.uint64Value
+        } else {
+            fileSize = 0
+        }
+
+        let subscriptions = (first["subscriptions"] as? NSNumber)?.intValue ?? 0
+        let favorited = (first["favorited"] as? NSNumber)?.intValue ?? 0
+        let views = (first["views"] as? NSNumber)?.intValue ?? 0
+
+        var tags: [String] = []
+        if let tagObjects = first["tags"] as? [[String: Any]] {
+            for t in tagObjects {
+                if let name = t["tag"] as? String, !name.isEmpty {
+                    tags.append(name)
+                }
+            }
+        }
+
+        let rawDesc = first["description"] as? String ?? ""
+        return WorkshopItemDetail(
+            id: id,
+            title: title,
+            previewURL: fullResolutionPreviewURL(from: previewURL),
+            fileSizeBytes: fileSize,
+            subscriptions: subscriptions,
+            favorited: favorited,
+            views: views,
+            tags: tags,
+            descriptionText: stripSteamBBCode(rawDesc)
+        )
+    }
+
+    @discardableResult
+    func fetchWorkshopItemDetail(
+        itemID: String,
+        completion: @escaping (Result<WorkshopItemDetail, Error>) -> Void
+    ) -> URLSessionDataTask? {
+        let cleanID = itemID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty,
+              let url = URL(string: "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/") else {
+            DispatchQueue.main.async {
+                completion(.failure(NSError(domain: "SteamWorkshopService", code: 43, userInfo: [NSLocalizedDescriptionKey: "无效的工坊物品 ID"])))
+            }
+            return nil
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10.0)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("MacDynamicWallpaperEngine/1.0", forHTTPHeaderField: "User-Agent")
+        let body = "itemcount=1&publishedfileids[0]=\(cleanID)"
+        req.httpBody = body.data(using: .utf8)
+
+        let task = URLSession.shared.dataTask(with: req) { data, _, error in
+            if let error {
+                DispatchQueue.main.async { completion(.failure(error)) }
+                return
+            }
+            do {
+                let detail = try Self.parsePublishedFileDetailsResponse(data ?? Data())
+                DispatchQueue.main.async { completion(.success(detail)) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+        task.resume()
+        return task
+    }
+
+    @discardableResult
+    func fetchRawPreviewData(
+        from urlString: String,
+        completion: @escaping (Result<(data: Data, isAnimatedGIF: Bool), Error>) -> Void
+    ) -> URLSessionDataTask? {
+        let fullURLString = Self.fullResolutionPreviewURL(from: urlString)
+        guard let url = URL(string: fullURLString) else {
+            DispatchQueue.main.async {
+                completion(.failure(NSError(domain: "SteamWorkshopService", code: 44, userInfo: [NSLocalizedDescriptionKey: "无效的预览图地址"])))
+            }
+            return nil
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15.0)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        let task = mediaSession.dataTask(with: req) { data, _, error in
+            if let error {
+                DispatchQueue.main.async { completion(.failure(error)) }
+                return
+            }
+            guard let data, !data.isEmpty else {
+                DispatchQueue.main.async {
+                    completion(.failure(NSError(domain: "SteamWorkshopService", code: 45, userInfo: [NSLocalizedDescriptionKey: "预览图内容为空"])))
+                }
+                return
+            }
+
+            let isGIFHeader: Bool
+            if data.count >= 6 {
+                let prefix = String(data: data.prefix(6), encoding: .ascii) ?? ""
+                isGIFHeader = (prefix == "GIF87a" || prefix == "GIF89a")
+            } else {
+                isGIFHeader = false
+            }
+
+            var isAnimated = false
+            if isGIFHeader, let src = CGImageSourceCreateWithData(data as CFData, nil) {
+                isAnimated = CGImageSourceGetCount(src) > 1
+            }
+
+            DispatchQueue.main.async {
+                completion(.success((data: data, isAnimatedGIF: isAnimated)))
+            }
+        }
+        task.resume()
+        return task
     }
 }

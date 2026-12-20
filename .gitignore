@@ -1,10 +1,6 @@
 # Build & distribution outputs
 build/
 dist/
-output/
-
-# Copyright registration draft
-docs/软著申请表填写参考.md
 
 # macOS & Python caches
 .DS_Store
