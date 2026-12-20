@@ -1,13 +1,16 @@
+import AVFoundation
 import AppKit
+import Darwin
 import Foundation
 import ImageIO
+import QuartzCore
 
 final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegate {
-    private let item: WorkshopCatalogItem
-    private let localWallpaper: WallpaperItem?
+    private var item: WorkshopCatalogItem?
+    private var localWallpaper: WallpaperItem?
 
     private let mediaContainer = NSView()
-    private let imageView = NSImageView()
+    private let imageStageView = NSView()
     private var videoView: VideoWallpaperView?
     private let badgeLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
@@ -17,7 +20,8 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
     private let metaLabel = NSTextField(labelWithString: "")
     private let tagsLabel = NSTextField(labelWithString: "")
     private let descScrollView = NSScrollView()
-    private let descTextView = NSTextView()
+    private let descHost = FlippedContentView()
+    private let descLabel = NSTextField(wrappingLabelWithString: "")
 
     private let openExternalBtn = NSButton(title: "在浏览器打开 Steam 页面", target: nil, action: nil)
     private let closeBtn = NSButton(title: "关闭", target: nil, action: nil)
@@ -26,16 +30,23 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
     private var isMuted = true
     private var detailTask: URLSessionDataTask?
     private var previewTask: URLSessionDataTask?
-    private var didClose = false
+
+    private var gifData: Data?
+    private var gifSource: CGImageSource?
+    private var gifFrameCount: Int = 0
+    private var gifFrameIndex: Int = 0
+    private var gifNeedsDownsample: Bool = false
+    private var gifTimer: Timer?
+
+    private var isPresenting = false
+    private var presentationGeneration: UInt64 = 0
+    private var hasAppliedFullPreview = false
 
     var onPrimaryAction: ((WorkshopCatalogItem, WallpaperItem?) -> Void)?
     var onOpenExternal: ((WorkshopCatalogItem) -> Void)?
     var onClose: (() -> Void)?
 
-    init(item: WorkshopCatalogItem, localWallpaper: WallpaperItem?) {
-        self.item = item
-        self.localWallpaper = localWallpaper
-
+    init() {
         let fixedSize = NSSize(width: 520, height: 440)
         let win = NSWindow(
             contentRect: NSRect(origin: .zero, size: fixedSize),
@@ -43,7 +54,7 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
             backing: .buffered,
             defer: false
         )
-        win.title = "壁纸预览 · \(item.title)"
+        win.title = "壁纸预览"
         win.minSize = fixedSize
         win.maxSize = fixedSize
         win.isReleasedWhenClosed = false
@@ -58,7 +69,7 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
     }
 
     deinit {
-        cleanupResources()
+        resetMediaAndTasks(reclaimHeap: false)
     }
 
     private func setupUI() {
@@ -70,6 +81,12 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
         mediaContainer.layer?.backgroundColor = NSColor.black.cgColor
         mediaContainer.layer?.cornerRadius = 10
         mediaContainer.layer?.masksToBounds = true
+
+        imageStageView.translatesAutoresizingMaskIntoConstraints = false
+        imageStageView.wantsLayer = true
+        imageStageView.layer?.contentsGravity = .resizeAspect
+        imageStageView.layer?.backgroundColor = NSColor.black.cgColor
+        imageStageView.layer?.masksToBounds = true
 
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
@@ -90,87 +107,42 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
         muteButton.action = #selector(handleToggleMute)
         muteButton.isHidden = true
 
-        if let local = localWallpaper, let videoPath = local.videoPath, FileManager.default.fileExists(atPath: videoPath) {
-            let vv = VideoWallpaperView(frame: .zero)
-            vv.translatesAutoresizingMaskIntoConstraints = false
-            vv.loadVideo(
-                path: videoPath,
-                bufferSeconds: 1.0,
-                playback: PlaybackConfig(muted: true, volume: 0.7, rate: 1.0, fillMode: .aspectFit),
-                paused: false
-            )
-            mediaContainer.addSubview(vv)
-            NSLayoutConstraint.activate([
-                vv.topAnchor.constraint(equalTo: mediaContainer.topAnchor),
-                vv.leadingAnchor.constraint(equalTo: mediaContainer.leadingAnchor),
-                vv.trailingAnchor.constraint(equalTo: mediaContainer.trailingAnchor),
-                vv.bottomAnchor.constraint(equalTo: mediaContainer.bottomAnchor),
-            ])
-            videoView = vv
-            setBadgeText("本地视频实时预览")
-            muteButton.isHidden = false
-        } else {
-            imageView.translatesAutoresizingMaskIntoConstraints = false
-            imageView.imageScaling = .scaleProportionallyUpOrDown
-            imageView.animates = true
-            imageView.alignment = .center
-            imageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            imageView.setContentHuggingPriority(.defaultLow, for: .vertical)
-            imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-            mediaContainer.addSubview(imageView)
-            NSLayoutConstraint.activate([
-                imageView.topAnchor.constraint(equalTo: mediaContainer.topAnchor),
-                imageView.leadingAnchor.constraint(equalTo: mediaContainer.leadingAnchor),
-                imageView.trailingAnchor.constraint(equalTo: mediaContainer.trailingAnchor),
-                imageView.bottomAnchor.constraint(equalTo: mediaContainer.bottomAnchor),
-            ])
-            setBadgeText("正在加载高清预览...")
-            spinner.startAnimation(nil)
-        }
-
+        mediaContainer.addSubview(imageStageView)
         mediaContainer.addSubview(badgeLabel)
         mediaContainer.addSubview(spinner)
         mediaContainer.addSubview(muteButton)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.stringValue = item.title
         titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .bold)
         titleLabel.textColor = .labelColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
-        if let local = localWallpaper {
-            metaLabel.stringValue = "已下载 · \(local.resolutionText) · \(local.formattedSize) · 时长 \(local.formattedDuration)"
-        } else {
-            metaLabel.stringValue = "正在获取文件大小与订阅信息... · 工坊 ID #\(item.id)"
-        }
         metaLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         metaLabel.textColor = .secondaryLabelColor
         metaLabel.lineBreakMode = .byTruncatingTail
 
         tagsLabel.translatesAutoresizingMaskIntoConstraints = false
-        tagsLabel.stringValue = "分类：\(item.tagLabel)"
         tagsLabel.font = NSFont.systemFont(ofSize: 11.5)
         tagsLabel.textColor = .tertiaryLabelColor
         tagsLabel.lineBreakMode = .byTruncatingTail
 
-        descTextView.isEditable = false
-        descTextView.isSelectable = true
-        descTextView.drawsBackground = false
-        descTextView.font = NSFont.systemFont(ofSize: 12)
-        descTextView.textColor = .secondaryLabelColor
-        descTextView.string = ""
-        descTextView.isVerticallyResizable = true
-        descTextView.isHorizontallyResizable = false
-        descTextView.autoresizingMask = [.width]
+        descHost.translatesAutoresizingMaskIntoConstraints = false
+        descLabel.translatesAutoresizingMaskIntoConstraints = false
+        descLabel.isEditable = false
+        descLabel.isSelectable = true
+        descLabel.font = NSFont.systemFont(ofSize: 12)
+        descLabel.textColor = .secondaryLabelColor
+        descLabel.stringValue = ""
+        descLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        descHost.addSubview(descLabel)
 
         descScrollView.translatesAutoresizingMaskIntoConstraints = false
         descScrollView.hasVerticalScroller = true
         descScrollView.drawsBackground = false
         descScrollView.borderType = .noBorder
-        descScrollView.documentView = descTextView
+        descScrollView.documentView = descHost
 
         [openExternalBtn, closeBtn, primaryActionBtn].forEach {
             $0.bezelStyle = .rounded
@@ -181,7 +153,6 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
         openExternalBtn.action = #selector(handleOpenExternal)
         closeBtn.action = #selector(handleClose)
         closeBtn.keyEquivalent = "\u{1b}"
-        primaryActionBtn.title = localWallpaper != nil ? "✓ 设为当前壁纸" : "⬇ 下载并应用"
         primaryActionBtn.keyEquivalent = "\r"
         primaryActionBtn.action = #selector(handlePrimaryAction)
 
@@ -203,6 +174,11 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
             mediaContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             mediaContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             mediaContainer.heightAnchor.constraint(equalToConstant: 275),
+
+            imageStageView.topAnchor.constraint(equalTo: mediaContainer.topAnchor),
+            imageStageView.leadingAnchor.constraint(equalTo: mediaContainer.leadingAnchor),
+            imageStageView.trailingAnchor.constraint(equalTo: mediaContainer.trailingAnchor),
+            imageStageView.bottomAnchor.constraint(equalTo: mediaContainer.bottomAnchor),
 
             badgeLabel.topAnchor.constraint(equalTo: mediaContainer.topAnchor, constant: 8),
             badgeLabel.leadingAnchor.constraint(equalTo: mediaContainer.leadingAnchor, constant: 8),
@@ -231,15 +207,105 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
             descScrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             descScrollView.bottomAnchor.constraint(equalTo: buttonRow.topAnchor, constant: -10),
 
+            descHost.topAnchor.constraint(equalTo: descScrollView.contentView.topAnchor),
+            descHost.leadingAnchor.constraint(equalTo: descScrollView.contentView.leadingAnchor),
+            descHost.widthAnchor.constraint(equalTo: descScrollView.contentView.widthAnchor),
+
+            descLabel.topAnchor.constraint(equalTo: descHost.topAnchor, constant: 2),
+            descLabel.leadingAnchor.constraint(equalTo: descHost.leadingAnchor, constant: 2),
+            descLabel.trailingAnchor.constraint(equalTo: descHost.trailingAnchor, constant: -2),
+            descLabel.bottomAnchor.constraint(equalTo: descHost.bottomAnchor, constant: -2),
+
             buttonRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             buttonRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             buttonRow.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
         ])
     }
 
-    func setThumbnailPlaceholder(_ image: NSImage?) {
-        guard videoView == nil, imageView.image == nil, let image else { return }
-        imageView.image = image
+    @discardableResult
+    func present(item: WorkshopCatalogItem, localWallpaper: WallpaperItem?) -> UInt64 {
+        resetMediaAndTasks(reclaimHeap: false)
+        presentationGeneration &+= 1
+        let gen = presentationGeneration
+        isPresenting = true
+        hasAppliedFullPreview = false
+        self.item = item
+        self.localWallpaper = localWallpaper
+
+        window?.title = "壁纸预览 · \(item.title)"
+        titleLabel.stringValue = item.title
+        if let local = localWallpaper {
+            metaLabel.stringValue = "已下载 · \(local.resolutionText) · \(local.formattedSize) · 时长 \(local.formattedDuration)"
+        } else {
+            metaLabel.stringValue = "正在获取文件大小与订阅信息... · 工坊 ID #\(item.id)"
+        }
+        tagsLabel.stringValue = "分类：\(item.tagLabel)"
+        descLabel.stringValue = ""
+        descScrollView.contentView.scroll(to: .zero)
+        descScrollView.reflectScrolledClipView(descScrollView.contentView)
+        primaryActionBtn.title = localWallpaper != nil ? "✓ 设为当前壁纸" : "⬇ 下载并应用"
+
+        if let local = localWallpaper, let videoPath = local.videoPath, FileManager.default.fileExists(atPath: videoPath) {
+            imageStageView.isHidden = true
+            isMuted = true
+            muteButton.title = "🔇 静音"
+            muteButton.isHidden = false
+            let vv = VideoWallpaperView(frame: .zero)
+            vv.translatesAutoresizingMaskIntoConstraints = false
+            vv.loadVideo(
+                path: videoPath,
+                bufferSeconds: 0.5,
+                playback: PlaybackConfig(muted: true, volume: 0.7, rate: 1.0, fillMode: .aspectFit),
+                paused: false
+            )
+            mediaContainer.addSubview(vv, positioned: .below, relativeTo: badgeLabel)
+            NSLayoutConstraint.activate([
+                vv.topAnchor.constraint(equalTo: mediaContainer.topAnchor),
+                vv.leadingAnchor.constraint(equalTo: mediaContainer.leadingAnchor),
+                vv.trailingAnchor.constraint(equalTo: mediaContainer.trailingAnchor),
+                vv.bottomAnchor.constraint(equalTo: mediaContainer.bottomAnchor),
+            ])
+            videoView = vv
+            setBadgeText("本地视频实时预览")
+            spinner.stopAnimation(nil)
+        } else {
+            imageStageView.isHidden = false
+            muteButton.isHidden = true
+            setBadgeText("正在加载预览...")
+            spinner.startAnimation(nil)
+        }
+
+        if window?.isVisible != true {
+            window?.center()
+        }
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        return gen
+    }
+
+    func dismissAndCleanup() {
+        if window?.isVisible == true {
+            close()
+        } else {
+            presentationGeneration &+= 1
+            isPresenting = false
+            resetMediaAndTasks(reclaimHeap: true)
+        }
+    }
+
+    func setThumbnailPlaceholder(_ image: NSImage?, generation: UInt64) {
+        guard isPresenting,
+              presentationGeneration == generation,
+              videoView == nil,
+              !hasAppliedFullPreview,
+              let image,
+              let cgImg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageStageView.layer?.contents = cgImg
+        CATransaction.commit()
     }
 
     func setDetailTask(_ task: URLSessionDataTask?) {
@@ -252,46 +318,119 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
         previewTask = task
     }
 
-    func applyPreviewData(_ data: Data, isAnimatedGIF: Bool) {
-        guard !didClose, videoView == nil else { return }
+    func applyPreviewData(_ data: Data, isAnimatedGIF: Bool, generation: UInt64) {
+        guard isPresenting, presentationGeneration == generation, videoView == nil else { return }
         spinner.stopAnimation(nil)
-        let decoded: NSImage?
-        if isAnimatedGIF {
-            decoded = NSImage(data: data)
-        } else {
-            decoded = autoreleasepool {
-                guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-                    return nil
+        hasAppliedFullPreview = true
+        stopGIFPlayback()
+
+        if isAnimatedGIF && data.count <= 8 * 1024 * 1024,
+           let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+            let count = CGImageSourceGetCount(src)
+            if count > 1 {
+                var needsDownsample = false
+                if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+                    let w = props[kCGImagePropertyPixelWidth] as? Int ?? 0
+                    let h = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+                    needsDownsample = max(w, h) > 640
                 }
-                let opts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 1040,
-                ]
-                guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
-                    return nil
-                }
-                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                gifData = data
+                gifSource = src
+                gifFrameCount = count
+                gifFrameIndex = 0
+                gifNeedsDownsample = needsDownsample
+                renderCurrentGIFFrameAndScheduleNext(generation: generation)
+                setBadgeText("动态 GIF 预览")
+                return
             }
         }
-        if let img = decoded {
-            imageView.animates = isAnimatedGIF
-            imageView.image = img
-            setBadgeText(isAnimatedGIF ? "动态 GIF 预览" : "高清封面预览（作者未上传动图，下载后可播放完整视频）")
-        } else if imageView.image == nil {
+
+        let decodedCG: CGImage? = autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+                return nil
+            }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 984,
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary)
+        }
+        if let cg = decodedCG {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageStageView.layer?.contents = cg
+            CATransaction.commit()
+            setBadgeText("高清封面预览（作者未上传动图，下载后可播放完整视频）")
+        } else if imageStageView.layer?.contents == nil {
             setBadgeText("预览图解码失败")
         }
     }
 
-    func applyPreviewFailure() {
-        guard !didClose, videoView == nil else { return }
-        spinner.stopAnimation(nil)
-        setBadgeText(imageView.image != nil ? "封面预览（高清原图加载超时）" : "预览图加载失败，可点击左下角前往 Steam 查看")
+    private func renderCurrentGIFFrameAndScheduleNext(generation: UInt64) {
+        guard isPresenting,
+              presentationGeneration == generation,
+              let src = gifSource,
+              gifFrameCount > 1 else {
+            return
+        }
+
+        let index = gifFrameIndex
+        var frameDelay: Double = 0.08
+        autoreleasepool {
+            let cgFrame: CGImage?
+            if gifNeedsDownsample {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCache: false,
+                    kCGImageSourceShouldCacheImmediately: false,
+                    kCGImageSourceThumbnailMaxPixelSize: 640,
+                ]
+                cgFrame = CGImageSourceCreateThumbnailAtIndex(src, index, opts as CFDictionary)
+            } else {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceShouldCache: false,
+                    kCGImageSourceShouldCacheImmediately: false,
+                ]
+                cgFrame = CGImageSourceCreateImageAtIndex(src, index, opts as CFDictionary)
+            }
+
+            if let cgFrame {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                imageStageView.layer?.contents = cgFrame
+                CATransaction.commit()
+            }
+
+            if let props = CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [CFString: Any],
+               let gifDict = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                let rawDelay = (gifDict[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+                    ?? (gifDict[kCGImagePropertyGIFDelayTime] as? Double)
+                    ?? 0.08
+                frameDelay = rawDelay <= 0.011 ? 0.08 : rawDelay
+            }
+        }
+
+        let clampedDelay = max(0.05, min(1.0, frameDelay))
+        gifFrameIndex = (index + 1) % gifFrameCount
+
+        let timer = Timer(timeInterval: clampedDelay, repeats: false) { [weak self] _ in
+            self?.renderCurrentGIFFrameAndScheduleNext(generation: generation)
+        }
+        gifTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    func applyDetail(_ detail: WorkshopItemDetail) {
-        guard !didClose else { return }
+    func applyPreviewFailure(generation: UInt64) {
+        guard isPresenting, presentationGeneration == generation, videoView == nil else { return }
+        spinner.stopAnimation(nil)
+        setBadgeText(imageStageView.layer?.contents != nil ? "封面预览（高清原图加载超时）" : "预览图加载失败，可点击左下角前往 Steam 查看")
+    }
+
+    func applyDetail(_ detail: WorkshopItemDetail, generation: UInt64) {
+        guard isPresenting, presentationGeneration == generation else { return }
         if !detail.title.isEmpty {
             titleLabel.stringValue = detail.title
             window?.title = "壁纸预览 · \(detail.title)"
@@ -318,11 +457,7 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
         if !detail.tags.isEmpty {
             tagsLabel.stringValue = "标签：" + detail.tags.prefix(8).joined(separator: " / ")
         }
-        if !detail.descriptionText.isEmpty {
-            descTextView.string = detail.descriptionText
-        } else {
-            descTextView.string = "（作者未填写详细简介）"
-        }
+        descLabel.stringValue = detail.descriptionText.isEmpty ? "（作者未填写详细简介）" : detail.descriptionText
     }
 
     private func setBadgeText(_ text: String) {
@@ -336,24 +471,55 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
         return "\(value)"
     }
 
-    private func cleanupResources() {
+    private func stopGIFPlayback() {
+        gifTimer?.invalidate()
+        gifTimer = nil
+        gifSource = nil
+        gifData = nil
+        gifFrameCount = 0
+        gifFrameIndex = 0
+        gifNeedsDownsample = false
+    }
+
+    private func resetMediaAndTasks(reclaimHeap: Bool) {
         detailTask?.cancel()
         detailTask = nil
         previewTask?.cancel()
         previewTask = nil
-        videoView?.teardown()
-        videoView?.removeFromSuperview()
-        videoView = nil
-        imageView.image = nil
-        autoreleasepool {
-            URLCache.shared.removeAllCachedResponses()
+        spinner.stopAnimation(nil)
+        stopGIFPlayback()
+
+        if let vv = videoView {
+            vv.teardown()
+            (vv.layer as? AVPlayerLayer)?.contents = nil
+            vv.removeFromSuperview()
+            videoView = nil
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageStageView.layer?.removeAllAnimations()
+        imageStageView.layer?.contents = nil
+        CATransaction.commit()
+
+        descLabel.stringValue = ""
+
+        if reclaimHeap {
+            CATransaction.flush()
+            autoreleasepool {
+                URLCache.shared.removeAllCachedResponses()
+            }
+            malloc_zone_pressure_relief(nil, 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                malloc_zone_pressure_relief(nil, 0)
+            }
         }
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard !didClose else { return }
-        didClose = true
-        cleanupResources()
+        presentationGeneration &+= 1
+        isPresenting = false
+        resetMediaAndTasks(reclaimHeap: true)
         onClose?()
     }
 
@@ -364,10 +530,12 @@ final class WorkshopPreviewWindowController: NSWindowController, NSWindowDelegat
     }
 
     @objc private func handleOpenExternal() {
+        guard let item else { return }
         onOpenExternal?(item)
     }
 
     @objc private func handlePrimaryAction() {
+        guard let item else { return }
         onPrimaryAction?(item, localWallpaper)
         close()
     }

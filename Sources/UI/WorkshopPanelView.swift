@@ -380,7 +380,12 @@ final class WorkshopPanelView: NSView {
         } else {
             emptyHintLabel.isHidden = true
         }
-        rebuildGrid()
+        let existingIDs = gridHost.subviews.compactMap { ($0 as? WorkshopCardView)?.item.id }
+        if existingIDs == items.map(\.id) {
+            updateExistingCardStates()
+        } else {
+            rebuildGrid()
+        }
     }
 
     func setStatus(_ text: String, busy: Bool, downloadingItemID: String? = nil) {
@@ -405,7 +410,7 @@ final class WorkshopPanelView: NSView {
         } else {
             statusSpinner.stopAnimation(nil)
         }
-        rebuildGrid()
+        updateExistingCardStates()
     }
 
     func updateDownloadStage(statusText: String, badgeText: String) {
@@ -547,8 +552,23 @@ final class WorkshopPanelView: NSView {
         onQueryCatalog?(searchField.stringValue, selectedSort(), selectedCategory(), currentAgeFilter(), currentPage)
     }
 
+    private func updateExistingCardStates() {
+        for case let card as WorkshopCardView in gridHost.subviews {
+            let downloaded = downloadedIDs.contains(card.item.id) || downloadedTitles.contains(card.item.title)
+            let isThisDownloading = (downloadingItemID == card.item.id)
+            card.updateState(
+                isDownloaded: downloaded,
+                isDownloading: isThisDownloading,
+                anyBusy: isBusy
+            )
+        }
+    }
+
     private func rebuildGrid() {
-        gridHost.subviews.forEach { $0.removeFromSuperview() }
+        gridHost.subviews.forEach {
+            ($0 as? WorkshopCardView)?.clearPreviewImage()
+            $0.removeFromSuperview()
+        }
         for item in catalogItems {
             let downloaded = downloadedIDs.contains(item.id) || downloadedTitles.contains(item.title)
             let isThisDownloading = (downloadingItemID == item.id)

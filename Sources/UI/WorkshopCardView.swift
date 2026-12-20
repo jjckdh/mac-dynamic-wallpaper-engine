@@ -2,7 +2,7 @@ import AppKit
 
 final class WorkshopCardView: NSView {
     let item: WorkshopCatalogItem
-    private let isDownloaded: Bool
+    private var isDownloaded: Bool
     private let thumbView = NSView()
     private let previewBadge = NSTextField(labelWithString: "  预览  ")
     private let badgeLabel: NSTextField
@@ -119,6 +119,28 @@ final class WorkshopCardView: NSView {
         ])
     }
 
+    func updateState(isDownloaded: Bool, isDownloading: Bool, anyBusy: Bool) {
+        self.isDownloaded = isDownloaded
+        ThemePalette.styleCardLayer(layer, active: isDownloaded)
+        if isDownloaded {
+            subStateLabel.stringValue = "✓ 已下载"
+            subStateLabel.textColor = .systemGreen
+        } else {
+            subStateLabel.stringValue = "Steam 431960"
+            subStateLabel.textColor = .secondaryLabelColor
+        }
+        if isDownloading {
+            actionButton.title = "下载中..."
+            actionButton.isEnabled = false
+        } else if isDownloaded {
+            actionButton.title = "已下载 · 切换"
+            actionButton.isEnabled = !anyBusy
+        } else {
+            actionButton.title = "⬇ 下载并应用"
+            actionButton.isEnabled = !anyBusy
+        }
+    }
+
     func setPreviewImage(_ image: NSImage?) {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         thumbView.layer?.contentsScale = scale
@@ -128,6 +150,10 @@ final class WorkshopCardView: NSView {
         } else {
             thumbView.layer?.contents = nil
         }
+    }
+
+    func clearPreviewImage() {
+        thumbView.layer?.contents = nil
     }
 
     override func mouseDown(with event: NSEvent) {

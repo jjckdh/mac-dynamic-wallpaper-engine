@@ -1,6 +1,8 @@
 import AppKit
 import AVFoundation
+import Darwin
 import Foundation
+import ImageIO
 import ScreenSaver
 import Vision
 
@@ -908,6 +910,76 @@ private enum SelfTestRunner {
             thumbCover.contains("imw=360") && thumbCover.contains("imh=202"),
             "Steam 网格缩略图缩放参数拼接失败: \(thumbCover)"
         )
+        let modalCover = SteamWorkshopService.modalPreviewURL(from: "https://images.steamusercontent.com/ugc/12345/ABC/")
+        try assertTrue(
+            modalCover.contains("imw=640") && modalCover.contains("imh=360"),
+            "Steam 预览弹窗缩放参数拼接失败: \(modalCover)"
+        )
+
+        // 5b. Memory regression test: reuse WorkshopPreviewWindowController across 12 animated GIF cycles
+        let gifBytes: Data = autoreleasepool {
+            let buffer = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(buffer, "com.compuserve.gif" as CFString, 20, nil) else {
+                return Data()
+            }
+            CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+            let frameProps: [CFString: Any] = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.05]]
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            for idx in 0..<20 {
+                guard let ctx = CGContext(
+                    data: nil,
+                    width: 256,
+                    height: 256,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 256 * 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else {
+                    continue
+                }
+                ctx.setFillColor(red: CGFloat(idx * 12) / 255.0, green: 0.35, blue: 0.72, alpha: 1.0)
+                ctx.fill(CGRect(x: 0, y: 0, width: 256, height: 256))
+                if let frame = ctx.makeImage() {
+                    CGImageDestinationAddImage(dest, frame, frameProps as CFDictionary)
+                }
+            }
+            CGImageDestinationFinalize(dest)
+            return buffer as Data
+        }
+        try assertTrue(gifBytes.count > 1000, "测试用多帧 GIF 生成失败")
+
+        let previewCtrl = WorkshopPreviewWindowController()
+        let monitorForPreview = ResourceMonitor()
+        var afterFirstCycleMB = 0.0
+        for cycle in 1...12 {
+            let dummyItem = WorkshopCatalogItem(
+                id: "38580000\(String(format: "%02d", cycle))",
+                title: "预览内存回归测试 #\(cycle)",
+                previewImageURL: "",
+                detailURL: "https://steamcommunity.com/sharedfiles/filedetails/?id=3858000001",
+                tagLabel: "精选视频"
+            )
+            autoreleasepool {
+                let gen = previewCtrl.present(item: dummyItem, localWallpaper: nil)
+                previewCtrl.applyPreviewData(gifBytes, isAnimatedGIF: true, generation: gen)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+                previewCtrl.dismissAndCleanup()
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            if cycle == 1 {
+                malloc_zone_pressure_relief(nil, 0)
+                afterFirstCycleMB = monitorForPreview.memoryFootprintMB().physFootprintMB
+            }
+        }
+        malloc_zone_pressure_relief(nil, 0)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        let afterTwelfthCycleMB = monitorForPreview.memoryFootprintMB().physFootprintMB
+        let growthMB = afterTwelfthCycleMB - afterFirstCycleMB
+        try assertTrue(
+            growthMB < 12.0,
+            String(format: "预览窗口 12 次动图开关循环内存增长过大: %.2f MB (第1次=%.2f MB, 第12次=%.2f MB)", growthMB, afterFirstCycleMB, afterTwelfthCycleMB)
+        )
+        print(String(format: "       [PreviewGIF12] after#1=%.2fMB after#12=%.2fMB delta=%+.2fMB", afterFirstCycleMB, afterTwelfthCycleMB, growthMB))
         let cleanedDesc = SteamWorkshopService.stripSteamBBCode("[h1]标题[/h1]\n[b]加粗[/b] [img]https://x/a.png[/img] 内容")
         try assertTrue(cleanedDesc.contains("标题") && cleanedDesc.contains("加粗") && !cleanedDesc.contains("[img]") && !cleanedDesc.contains("[b]"), "Steam BBCode 清理异常: \(cleanedDesc)")
         let sampleDetailJSON = """

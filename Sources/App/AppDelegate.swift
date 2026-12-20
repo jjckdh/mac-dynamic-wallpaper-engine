@@ -1,5 +1,7 @@
 import AppKit
+import Darwin
 import Foundation
+import QuartzCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let resourceMonitor = ResourceMonitor()
@@ -138,8 +140,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         controlWindow?.onWindowClosed = { [weak self] in
+            self?.workshopPreviewController?.dismissAndCleanup()
             self?.workshopService.clearPreviewCache()
             self?.windowManager.trimCaches()
+            CATransaction.flush()
+            malloc_zone_pressure_relief(nil, 0)
         }
 
         controlWindow?.galleryPanel.onSelectWallpaper = { [weak self] item in
@@ -187,6 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controlWindow?.performancePanel.onTrimMemory = { [weak self] in
             self?.workshopService.clearPreviewCache()
             self?.windowManager.trimCaches()
+            CATransaction.flush()
+            malloc_zone_pressure_relief(nil, 0)
             self?.refreshTelemetry()
         }
 
@@ -334,54 +341,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openWorkshopPreviewWindow(for item: WorkshopCatalogItem) {
-        workshopPreviewController?.close()
-        workshopPreviewController = nil
-
-        let localMatch = library.findWallpaper(workshopItemID: item.id, title: item.title)
-        let previewCtrl = WorkshopPreviewWindowController(item: item, localWallpaper: localMatch)
-        previewCtrl.onPrimaryAction = { [weak self] pickedItem, localWallpaper in
-            guard let self else { return }
-            if let existing = localWallpaper {
-                self.activateWallpaper(existing)
-                self.controlWindow?.workshopPanel.setStatus("已切换到已下载壁纸：\(existing.title)", busy: false)
-                return
-            }
-            if let session = self.workshopService.unifiedSession, session.isValid {
-                self.startWorkshopDownload(itemIDs: [pickedItem.id], downloadingItemID: pickedItem.id, username: session.accountName, password: nil, guardCode: nil)
-            } else {
-                let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-                if savedUser.isEmpty || !self.workshopService.hasCachedSteamCredentials() {
-                    self.openSteamQRLoginWindow(pendingItemIDs: [pickedItem.id])
+        let previewCtrl: WorkshopPreviewWindowController
+        if let existing = workshopPreviewController {
+            previewCtrl = existing
+        } else {
+            let created = WorkshopPreviewWindowController()
+            created.onPrimaryAction = { [weak self] pickedItem, localWallpaper in
+                guard let self else { return }
+                if let existing = localWallpaper {
+                    self.activateWallpaper(existing)
+                    self.controlWindow?.workshopPanel.setStatus("已切换到已下载壁纸：\(existing.title)", busy: false)
+                    return
+                }
+                if let session = self.workshopService.unifiedSession, session.isValid {
+                    self.startWorkshopDownload(itemIDs: [pickedItem.id], downloadingItemID: pickedItem.id, username: session.accountName, password: nil, guardCode: nil)
                 } else {
-                    self.startWorkshopDownload(itemIDs: [pickedItem.id], downloadingItemID: pickedItem.id, username: savedUser, password: nil, guardCode: nil)
+                    let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if savedUser.isEmpty || !self.workshopService.hasCachedSteamCredentials() {
+                        self.openSteamQRLoginWindow(pendingItemIDs: [pickedItem.id])
+                    } else {
+                        self.startWorkshopDownload(itemIDs: [pickedItem.id], downloadingItemID: pickedItem.id, username: savedUser, password: nil, guardCode: nil)
+                    }
                 }
             }
-        }
-        previewCtrl.onOpenExternal = { pickedItem in
-            if let url = URL(string: pickedItem.detailURL) {
-                NSWorkspace.shared.open(url)
+            created.onOpenExternal = { pickedItem in
+                if let url = URL(string: pickedItem.detailURL) {
+                    NSWorkspace.shared.open(url)
+                }
             }
-        }
-        previewCtrl.onClose = { [weak self, weak previewCtrl] in
-            if self?.workshopPreviewController === previewCtrl {
-                self?.workshopPreviewController = nil
-            }
+            workshopPreviewController = created
+            previewCtrl = created
         }
 
-        workshopPreviewController = previewCtrl
-        previewCtrl.showWindow(nil)
-        previewCtrl.window?.makeKeyAndOrderFront(nil)
+        let localMatch = library.findWallpaper(workshopItemID: item.id, title: item.title)
+        let generation = previewCtrl.present(item: item, localWallpaper: localMatch)
 
         if localMatch == nil && !item.previewImageURL.isEmpty {
             workshopService.loadPreviewImage(from: item.previewImageURL) { [weak previewCtrl] thumb in
-                previewCtrl?.setThumbnailPlaceholder(thumb)
+                previewCtrl?.setThumbnailPlaceholder(thumb, generation: generation)
             }
             let previewTask = workshopService.fetchRawPreviewData(from: item.previewImageURL) { [weak previewCtrl] result in
                 switch result {
                 case .success(let payload):
-                    previewCtrl?.applyPreviewData(payload.data, isAnimatedGIF: payload.isAnimatedGIF)
+                    previewCtrl?.applyPreviewData(payload.data, isAnimatedGIF: payload.isAnimatedGIF, generation: generation)
                 case .failure:
-                    previewCtrl?.applyPreviewFailure()
+                    previewCtrl?.applyPreviewFailure(generation: generation)
                 }
             }
             previewCtrl.setPreviewTask(previewTask)
@@ -389,7 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let detailTask = workshopService.fetchWorkshopItemDetail(itemID: item.id) { [weak previewCtrl] result in
             if case .success(let detail) = result {
-                previewCtrl?.applyDetail(detail)
+                previewCtrl?.applyDetail(detail, generation: generation)
             }
         }
         previewCtrl.setDetailTask(detailTask)

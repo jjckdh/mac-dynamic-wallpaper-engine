@@ -63,7 +63,8 @@ final class SteamWorkshopService {
     private let injectedDownloadsDirectory: URL?
     private let previewCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 30
+        cache.countLimit = 18
+        cache.totalCostLimit = 6 * 1024 * 1024
         return cache
     }()
     private let mediaSession: URLSession = {
@@ -2370,6 +2371,32 @@ final class SteamWorkshopService {
     func clearPreviewCache() {
         previewCache.removeAllObjects()
         URLCache.shared.removeAllCachedResponses()
+        mediaSession.flush {}
+        malloc_zone_pressure_relief(nil, 0)
+    }
+
+    static func modalPreviewURL(from rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed) else {
+            return trimmed
+        }
+        let host = (components.host ?? "").lowercased()
+        if host.contains("steamusercontent.com") || host.contains("steamstatic.com") {
+            let filterNames: Set<String> = ["imw", "imh", "ima", "impolicy", "imcolor", "letterbox"]
+            var items = (components.queryItems ?? []).filter { !filterNames.contains($0.name.lowercased()) }
+            items.append(contentsOf: [
+                URLQueryItem(name: "imw", value: "640"),
+                URLQueryItem(name: "imh", value: "360"),
+                URLQueryItem(name: "ima", value: "fit"),
+                URLQueryItem(name: "impolicy", value: "Letterbox"),
+                URLQueryItem(name: "imcolor", value: "#000000"),
+                URLQueryItem(name: "letterbox", value: "false"),
+            ])
+            components.queryItems = items
+            return components.url?.absoluteString ?? trimmed
+        }
+        return trimmed
     }
 
     static func gridThumbnailPreviewURL(from rawURL: String) -> String {
@@ -2432,7 +2459,8 @@ final class SteamWorkshopService {
                     DispatchQueue.main.async { completion(nil) }
                     return
                 }
-                self?.previewCache.setObject(img, forKey: key)
+                let cost = img.cgImage(forProposedRect: nil, context: nil, hints: nil).map { $0.bytesPerRow * $0.height } ?? (360 * 202 * 4)
+                self?.previewCache.setObject(img, forKey: key, cost: cost)
                 DispatchQueue.main.async { completion(img) }
             }
             return
@@ -2445,7 +2473,8 @@ final class SteamWorkshopService {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
-            self?.previewCache.setObject(img, forKey: key)
+            let cost = img.cgImage(forProposedRect: nil, context: nil, hints: nil).map { $0.bytesPerRow * $0.height } ?? (360 * 202 * 4)
+            self?.previewCache.setObject(img, forKey: key, cost: cost)
             DispatchQueue.main.async { completion(img) }
         }.resume()
     }
@@ -2574,7 +2603,7 @@ final class SteamWorkshopService {
         let body = "itemcount=1&publishedfileids[0]=\(cleanID)"
         req.httpBody = body.data(using: .utf8)
 
-        let task = URLSession.shared.dataTask(with: req) { data, _, error in
+        let task = mediaSession.dataTask(with: req) { data, _, error in
             if let error {
                 DispatchQueue.main.async { completion(.failure(error)) }
                 return
@@ -2595,8 +2624,8 @@ final class SteamWorkshopService {
         from urlString: String,
         completion: @escaping (Result<(data: Data, isAnimatedGIF: Bool), Error>) -> Void
     ) -> URLSessionDataTask? {
-        let fullURLString = Self.fullResolutionPreviewURL(from: urlString)
-        guard let url = URL(string: fullURLString) else {
+        let previewURLString = Self.modalPreviewURL(from: urlString)
+        guard let url = URL(string: previewURLString) else {
             DispatchQueue.main.async {
                 completion(.failure(NSError(domain: "SteamWorkshopService", code: 44, userInfo: [NSLocalizedDescriptionKey: "无效的预览图地址"])))
             }
@@ -2626,7 +2655,7 @@ final class SteamWorkshopService {
             }
 
             var isAnimated = false
-            if isGIFHeader, let src = CGImageSourceCreateWithData(data as CFData, nil) {
+            if isGIFHeader, let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
                 isAnimated = CGImageSourceGetCount(src) > 1
             }
 
