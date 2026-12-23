@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compile native Swift app bundle cleanly using only Apple system frameworks."""
 
+import argparse
 import math
 import os
 import platform
@@ -24,6 +25,7 @@ SAVER_EXEC = "MacDynamicWallpaperSaver"
 BUNDLE_TITLE = "Mac动态壁纸引擎"
 MIN_MACOS_VERSION = "12.0"
 TARGET_TRIPLE = f"{platform.machine()}-apple-macos{MIN_MACOS_VERSION}"
+DEFAULT_APP_VERSION = "3.0.2"
 
 
 def verify_min_macos_version(binary_path: Path, expected: str = MIN_MACOS_VERSION) -> None:
@@ -126,7 +128,7 @@ def build_icns(icns_out: Path) -> None:
         subprocess.run(["iconutil", "-c", "icns", str(iconset_dir), "-o", str(icns_out)], check=True)
 
 
-def build_saver_bundle() -> Path:
+def build_saver_bundle(app_version: str) -> Path:
     """Compile and sign the native macOS ScreenSaver (.saver) plugin bundle."""
     saver_sources = [
         str(SAVER_SRC_DIR / "MacDynamicWallpaperSaverView.swift"),
@@ -197,9 +199,9 @@ def build_saver_bundle() -> Path:
   <key>CFBundlePackageType</key>
   <string>BNDL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>{app_version}</string>
   <key>CFBundleVersion</key>
-  <string>1.0.0</string>
+  <string>{app_version}</string>
   <key>LSMinimumSystemVersion</key>
   <string>{MIN_MACOS_VERSION}</string>
   <key>NSHighResolutionCapable</key>
@@ -229,13 +231,22 @@ def build_saver_bundle() -> Path:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Build Mac动态壁纸引擎.app and MacDynamicWallpaper.saver")
+    parser.add_argument(
+        "--version",
+        default=os.environ.get("MDWE_VERSION", DEFAULT_APP_VERSION),
+        help=f"App semantic version (default: {DEFAULT_APP_VERSION})",
+    )
+    args = parser.parse_args()
+    app_version = args.version.strip().lstrip("vV") or DEFAULT_APP_VERSION
+
     swift_files = sorted(str(p) for p in SRC_DIR.rglob("*.swift"))
     if not swift_files:
         raise RuntimeError(f"No Swift sources found under {SRC_DIR}")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    saver_dir = build_saver_bundle()
+    saver_dir = build_saver_bundle(app_version)
     bin_path = BUILD_DIR / EXEC_NAME
 
     cmd = [
@@ -303,9 +314,9 @@ def main() -> None:
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>{app_version}</string>
   <key>CFBundleVersion</key>
-  <string>1.0.0</string>
+  <string>{app_version}</string>
   <key>LSMinimumSystemVersion</key>
   <string>{MIN_MACOS_VERSION}</string>
   <key>NSHighResolutionCapable</key>
@@ -329,7 +340,7 @@ def main() -> None:
         ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app_dir), str(zip_path)],
         check=True,
     )
-    print(f"[打包完成] App: {app_dir}")
+    print(f"[打包完成] App (v{app_version}): {app_dir}")
     print(f"[打包完成] Zip: {zip_path} ({zip_path.stat().st_size} bytes)")
 
 

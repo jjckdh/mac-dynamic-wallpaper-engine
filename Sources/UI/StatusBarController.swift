@@ -11,6 +11,7 @@ final class StatusBarController {
     private let syncLockItem = NSMenuItem(title: "同步当前画面到系统锁屏", action: #selector(handleSyncLockScreen), keyEquivalent: "l")
     private let ecoItem = NSMenuItem(title: "开启极致省电 (15 FPS / 0.5x)", action: #selector(handleToggleEco), keyEquivalent: "e")
     private let openItem = NSMenuItem(title: "打开主控制窗口", action: #selector(handleOpenWindow), keyEquivalent: "o")
+    private let updateItem = NSMenuItem(title: "检查软件更新...", action: #selector(handleCheckUpdate), keyEquivalent: "u")
     private let quitItem = NSMenuItem(title: "退出动态壁纸引擎", action: #selector(handleQuit), keyEquivalent: "q")
 
     var onTogglePause: (() -> Void)?
@@ -19,6 +20,7 @@ final class StatusBarController {
     var onSyncLockScreenNow: (() -> Void)?
     var onToggleEcoMode: (() -> Void)?
     var onOpenControlWindow: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
     var onQuit: (() -> Void)?
 
     init() {
@@ -42,7 +44,7 @@ final class StatusBarController {
         titleInfoItem.isEnabled = false
         metricsItem.isEnabled = false
 
-        [pauseItem, nextItem, openSystemSaverItem, syncLockItem, ecoItem, openItem, quitItem].forEach {
+        [pauseItem, nextItem, openSystemSaverItem, syncLockItem, ecoItem, openItem, updateItem, quitItem].forEach {
             $0.target = self
         }
 
@@ -56,6 +58,7 @@ final class StatusBarController {
         menu.addItem(ecoItem)
         menu.addItem(.separator())
         menu.addItem(openItem)
+        menu.addItem(updateItem)
         menu.addItem(quitItem)
 
         statusItem.menu = menu
@@ -91,6 +94,18 @@ final class StatusBarController {
 
     @objc private func handleToggleEco() {
         onToggleEcoMode?()
+    }
+
+    func updateAvailableBadge(latestVersion: String?) {
+        if let latest = latestVersion, !latest.isEmpty {
+            updateItem.title = "↑ 发现新版本 v\(latest)（点击更新）"
+        } else {
+            updateItem.title = "检查软件更新..."
+        }
+    }
+
+    @objc private func handleCheckUpdate() {
+        onCheckForUpdates?()
     }
 
     @objc private func handleOpenWindow() {

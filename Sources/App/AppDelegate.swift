@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var workshopService = SteamWorkshopService(baseDirectory: library.baseDirectory)
     private let systemSaverService = SystemScreenSaverService()
     private lazy var lockScreenSyncService = LockScreenSyncService(baseDirectory: library.baseDirectory)
+    private let updateService = AppUpdateService()
 
     private var controlWindow: ControlWindowController?
     private var statusBar: StatusBarController?
@@ -27,6 +28,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var didBecomeActiveObserver: NSObjectProtocol?
     private var steamQRLoginController: SteamQRLoginWindowController?
     private var workshopPreviewController: WorkshopPreviewWindowController?
+    private var updateWindowController: UpdateWindowController?
+    private var latestAvailableRelease: AppReleaseInfo?
+    private var isCheckingUpdates = false
     private var isWorkshopDownloadActive = false
     private var autoScannedLocalWorkshopFolders: Set<String> = []
     private var lastLocalWorkshopDirModDate: Date?
@@ -71,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshTelemetry()
         showControlWindow()
         autoDetectLocalSteamWorkshopDownloads()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            self?.checkForUpdates(interactive: false)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -103,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBar?.onSyncLockScreenNow = { [weak self] in self?.syncCurrentWallpaperToLockScreen(showAlert: true) }
         statusBar?.onToggleEcoMode = { [weak self] in self?.toggleEcoPreset() }
         statusBar?.onOpenControlWindow = { [weak self] in self?.showControlWindow() }
+        statusBar?.onCheckForUpdates = { [weak self] in self?.checkForUpdates(interactive: true) }
         statusBar?.onQuit = { NSApp.terminate(nil) }
     }
 
@@ -154,6 +162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         controlWindow?.onTogglePause = { [weak self] in
             self?.toggleManualPause()
+        }
+        controlWindow?.onCheckForUpdates = { [weak self] in
+            self?.checkForUpdates(interactive: true)
         }
         controlWindow?.onTabChanged = { [weak self] tab in
             if tab == .workshop {
@@ -382,6 +393,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         controlWindow?.showWindow(nil)
         controlWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func checkForUpdates(interactive: Bool) {
+        if interactive, let cached = latestAvailableRelease {
+            presentUpdateWindow(for: cached)
+            return
+        }
+        guard !isCheckingUpdates else { return }
+        isCheckingUpdates = true
+
+        updateService.checkForUpdates { [weak self] result in
+            guard let self else { return }
+            self.isCheckingUpdates = false
+            switch result {
+            case .success(let checkResult):
+                switch checkResult {
+                case .updateAvailable(let release):
+                    self.latestAvailableRelease = release
+                    self.controlWindow?.updateAvailableBadge(latestVersion: release.version)
+                    self.statusBar?.updateAvailableBadge(latestVersion: release.version)
+                    if interactive {
+                        self.presentUpdateWindow(for: release)
+                    }
+                case .upToDate(let current, let latest):
+                    self.latestAvailableRelease = nil
+                    self.controlWindow?.updateAvailableBadge(latestVersion: nil)
+                    self.statusBar?.updateAvailableBadge(latestVersion: nil)
+                    if interactive {
+                        let alert = NSAlert()
+                        alert.messageText = "当前已是最新版本"
+                        alert.informativeText = "Mac动态壁纸引擎 v\(current) 已是最新版本（GitHub 最新版：v\(latest)）。"
+                        alert.alertStyle = .informational
+                        if let win = self.controlWindow?.window, win.isVisible {
+                            alert.beginSheetModal(for: win)
+                        } else {
+                            alert.runModal()
+                        }
+                    }
+                }
+            case .failure(let error):
+                guard interactive else { return }
+                let alert = NSAlert()
+                alert.messageText = "检查更新失败"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "前往 GitHub Releases")
+                alert.addButton(withTitle: "关闭")
+                alert.alertStyle = .warning
+                let handleChoice: (NSApplication.ModalResponse) -> Void = { resp in
+                    if resp == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(AppUpdateService.releasesPageURL)
+                    }
+                }
+                if let win = self.controlWindow?.window, win.isVisible {
+                    alert.beginSheetModal(for: win, completionHandler: handleChoice)
+                } else {
+                    handleChoice(alert.runModal())
+                }
+            }
+        }
+    }
+
+    private func presentUpdateWindow(for release: AppReleaseInfo) {
+        let ctrl: UpdateWindowController
+        if let existing = updateWindowController {
+            ctrl = existing
+        } else {
+            let created = UpdateWindowController()
+            created.onInstallRequested = { [weak self, weak created] pickedRelease in
+                guard let self, let created else { return }
+                created.setDownloading(progress: -1, statusText: "正在连接 GitHub 下载 \(pickedRelease.tagName)...")
+                self.updateService.downloadAndInstall(
+                    pickedRelease,
+                    onProgress: { [weak created] fraction, written, expected in
+                        let writtenStr = ByteCountFormatter.string(fromByteCount: written, countStyle: .file)
+                        let statusText: String
+                        if expected > 0 {
+                            let totalStr = ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)
+                            statusText = String(format: "正在下载：%@ / %@（%.0f%%）", writtenStr, totalStr, max(0, fraction) * 100.0)
+                        } else {
+                            statusText = "正在下载：\(writtenStr)"
+                        }
+                        created?.setDownloading(progress: fraction, statusText: statusText)
+                    },
+                    onStage: { [weak created] msg in
+                        created?.setInstalling(statusText: msg)
+                    },
+                    completion: { [weak created] installResult in
+                        switch installResult {
+                        case .success:
+                            NSApp.terminate(nil)
+                        case .failure(let error):
+                            created?.setError(error.localizedDescription)
+                        }
+                    }
+                )
+            }
+            created.onCancelDownload = { [weak self] in
+                self?.updateService.cancelActiveDownload()
+            }
+            created.onOpenReleasePage = { url in
+                NSWorkspace.shared.open(url)
+            }
+            updateWindowController = created
+            ctrl = created
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        ctrl.present(release: release, currentVersion: AppUpdateService.currentAppVersion())
     }
 
     private func openWorkshopPreviewWindow(for item: WorkshopCatalogItem) {

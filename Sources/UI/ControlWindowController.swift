@@ -19,11 +19,13 @@ final class ControlWindowController: NSWindowController, NSWindowDelegate {
     private let footerMemLabel = NSTextField(labelWithString: "内存 -- MB")
     private let footerStateLabel = NSTextField(labelWithString: "状态: 就绪")
     private let pauseBtn = NSButton(title: "暂停渲染", target: nil, action: nil)
+    private let updateBtn = NSButton(title: "v\(AppUpdateService.currentAppVersion()) · 检查更新", target: nil, action: nil)
     private var activeTab: TabIndex = .gallery
 
     var onTogglePause: (() -> Void)?
     var onTabChanged: ((TabIndex) -> Void)?
     var onWindowClosed: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
 
     init() {
         let win = NSWindow(
@@ -117,9 +119,20 @@ final class ControlWindowController: NSWindowController, NSWindowDelegate {
             pauseBtn.bottomAnchor.constraint(equalTo: statusCard.bottomAnchor, constant: -10),
         ])
 
+        updateBtn.translatesAutoresizingMaskIntoConstraints = false
+        updateBtn.isBordered = false
+        updateBtn.wantsLayer = true
+        updateBtn.layer?.cornerRadius = 7
+        updateBtn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+        updateBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        updateBtn.target = self
+        updateBtn.action = #selector(handleCheckUpdateClicked)
+        updateAvailableBadge(latestVersion: nil)
+
         sidebarView.addSubview(appBrand)
         sidebarView.addSubview(subBrand)
         sidebarView.addSubview(navStack)
+        sidebarView.addSubview(updateBtn)
         sidebarView.addSubview(statusCard)
 
         let divider = NSBox()
@@ -157,6 +170,11 @@ final class ControlWindowController: NSWindowController, NSWindowDelegate {
             navStack.topAnchor.constraint(equalTo: subBrand.bottomAnchor, constant: 18),
             navStack.leadingAnchor.constraint(equalTo: sidebarView.leadingAnchor, constant: 12),
             navStack.trailingAnchor.constraint(equalTo: sidebarView.trailingAnchor, constant: -12),
+
+            updateBtn.leadingAnchor.constraint(equalTo: sidebarView.leadingAnchor, constant: 12),
+            updateBtn.trailingAnchor.constraint(equalTo: sidebarView.trailingAnchor, constant: -12),
+            updateBtn.bottomAnchor.constraint(equalTo: statusCard.topAnchor, constant: -8),
+            updateBtn.heightAnchor.constraint(equalToConstant: 26),
 
             statusCard.leadingAnchor.constraint(equalTo: sidebarView.leadingAnchor, constant: 12),
             statusCard.trailingAnchor.constraint(equalTo: sidebarView.trailingAnchor, constant: -12),
@@ -217,8 +235,35 @@ final class ControlWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    func updateAvailableBadge(latestVersion: String?) {
+        let current = AppUpdateService.currentAppVersion()
+        if let latest = latestVersion, !latest.isEmpty {
+            updateBtn.layer?.backgroundColor = ThemePalette.brandAccent.withAlphaComponent(0.16).cgColor
+            updateBtn.attributedTitle = NSAttributedString(
+                string: "↑ 新版本 v\(latest)",
+                attributes: [
+                    .foregroundColor: ThemePalette.brandAccent,
+                    .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                ]
+            )
+        } else {
+            updateBtn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+            updateBtn.attributedTitle = NSAttributedString(
+                string: "v\(current) · 检查更新",
+                attributes: [
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                    .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+                ]
+            )
+        }
+    }
+
     @objc private func handlePauseClicked() {
         onTogglePause?()
+    }
+
+    @objc private func handleCheckUpdateClicked() {
+        onCheckForUpdates?()
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -40,7 +40,8 @@ private enum SelfTestRunner {
             testLiveMemoryFootprint()
             try testSystemScreenSaverPluginAndSync()
             try testSteamWorkshopIdParserAndPackageImport()
-            print("[总结] 全部 7 组核心自检测试通过。")
+            try testAppUpdateService()
+            print("[总结] 全部 8 组核心自检测试通过。")
             return true
         } catch {
             fputs("[失败] \(error.localizedDescription)\n", stderr)
@@ -1054,6 +1055,86 @@ private enum SelfTestRunner {
         panel.setLogExpanded(true)
 
         print("[PASS] 7/7 最小化防黑闪判定、Steam 工坊 QueryFiles/详情预览解析、workshopItemID 已下载追踪与商店视图验证")
+    }
+
+    private static func testAppUpdateService() throws {
+        // 1. Semver comparison edge cases
+        try assertTrue(AppUpdateService.isNewerVersion("v3.0.2", than: "3.0.1"), "v3.0.2 应大于 3.0.1")
+        try assertTrue(AppUpdateService.isNewerVersion("3.1.0", than: "3.0.9"), "3.1.0 应大于 3.0.9")
+        try assertTrue(AppUpdateService.isNewerVersion("3.0.10", than: "3.0.2"), "3.0.10 应大于 3.0.2")
+        try assertTrue(!AppUpdateService.isNewerVersion("v3.0.2", than: "3.0.2"), "相同版本不应判定为新版本")
+        try assertTrue(!AppUpdateService.isNewerVersion("3.0.1", than: "3.0.2"), "旧版本不应判定为新版本")
+
+        // 2. GitHub API release JSON parsing & asset picker
+        let apiJSON = """
+        {
+          "tag_name": "v3.1.0",
+          "name": "v3.1.0 多显示器独立壁纸",
+          "body": "- 新增多屏壁纸\\n- 修复 macOS 12+ 兼容性",
+          "html_url": "https://github.com/jjckdh/mac-dynamic-wallpaper-engine/releases/tag/v3.1.0",
+          "assets": [
+            {"name": "checksums.txt", "browser_download_url": "https://github.com/jjckdh/mac-dynamic-wallpaper-engine/releases/download/v3.1.0/checksums.txt", "size": 120},
+            {"name": "Mac.-macOS-x86_64.zip", "browser_download_url": "https://github.com/jjckdh/mac-dynamic-wallpaper-engine/releases/download/v3.1.0/Mac.-macOS-x86_64.zip", "size": 1500000},
+            {"name": "Mac.-macOS-arm64.zip", "browser_download_url": "https://github.com/jjckdh/mac-dynamic-wallpaper-engine/releases/download/v3.1.0/Mac.-macOS-arm64.zip", "size": 1580000}
+          ]
+        }
+        """
+        let apiInfo = try AppUpdateService.parseGitHubAPIRelease(data: Data(apiJSON.utf8))
+        try assertTrue(
+            apiInfo.tagName == "v3.1.0"
+                && apiInfo.version == "3.1.0"
+                && apiInfo.asset.name.contains("arm64")
+                && apiInfo.asset.sizeBytes == 1_580_000,
+            "GitHub API Release 解析异常: \(apiInfo)"
+        )
+
+        // 3. Zero-rate-limit web redirect & expanded_assets HTML fallback parsing
+        let redirectURL = URL(string: "https://github.com/jjckdh/mac-dynamic-wallpaper-engine/releases/tag/v3.0.1")
+        try assertTrue(
+            AppUpdateService.extractTagFromReleaseRedirectURL(redirectURL) == "v3.0.1",
+            "Release 重定向标签提取失败"
+        )
+        let expandedHTML = """
+        <a href="/jjckdh/mac-dynamic-wallpaper-engine/releases/download/v3.0.1/Mac.-macOS-arm64.zip">Mac.-macOS-arm64.zip</a>
+        <a href="/jjckdh/mac-dynamic-wallpaper-engine/archive/refs/tags/v3.0.1.zip">Source code (zip)</a>
+        """
+        let fallbackAssets = AppUpdateService.parseExpandedAssetsHTML(expandedHTML, tag: "v3.0.1")
+        try assertTrue(
+            fallbackAssets.count == 1
+                && fallbackAssets[0].name == "Mac.-macOS-arm64.zip"
+                && fallbackAssets[0].downloadURL.absoluteString.contains("/releases/download/v3.0.1/"),
+            "expanded_assets HTML 解析或过滤 source archive 失败: \(fallbackAssets)"
+        )
+
+        // 4. Extracted .app bundle validation (valid + wrong bundle ID rejection)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mdwe_upd_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let validApp = tmpDir.appendingPathComponent("good/Mac动态壁纸引擎.app", isDirectory: true)
+        let validMacOS = validApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: validMacOS, withIntermediateDirectories: true)
+        let goodPlist: [String: Any] = ["CFBundleIdentifier": AppUpdateService.expectedBundleIdentifier]
+        let goodPlistData = try PropertyListSerialization.data(fromPropertyList: goodPlist, format: .xml, options: 0)
+        try goodPlistData.write(to: validApp.appendingPathComponent("Contents/Info.plist"))
+        let goodExec = validMacOS.appendingPathComponent(AppUpdateService.expectedExecutableName)
+        try Data("#!/bin/sh\n".utf8).write(to: goodExec)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: goodExec.path)
+        let located = try AppUpdateService.validateExtractedAppBundle(in: tmpDir.appendingPathComponent("good"))
+        try assertTrue(located.lastPathComponent == "Mac动态壁纸引擎.app", "合法更新包校验失败")
+
+        let badApp = tmpDir.appendingPathComponent("bad/Other.app", isDirectory: true)
+        let badMacOS = badApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: badMacOS, withIntermediateDirectories: true)
+        let badPlistData = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.evil.fake"], format: .xml, options: 0)
+        try badPlistData.write(to: badApp.appendingPathComponent("Contents/Info.plist"))
+        var badRejected = false
+        do {
+            _ = try AppUpdateService.validateExtractedAppBundle(in: tmpDir.appendingPathComponent("bad"))
+        } catch AppUpdateError.invalidBundle {
+            badRejected = true
+        }
+        try assertTrue(badRejected, "非法 Bundle ID 的更新包必须被拦截")
+
+        print("[PASS] 8/8 软件内更新服务（语义化版本、GitHub API/网页双通道解析、更新包校验）验证")
     }
 
     static func verifyUI(outputDir: String) -> Bool {
