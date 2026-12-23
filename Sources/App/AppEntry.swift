@@ -74,7 +74,7 @@ private enum SelfTestRunner {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let videoURL = tmpDir.appendingPathComponent("test_loop.mp4")
-        try SampleVideoGenerator.generateAuroraLoop(to: videoURL, durationSeconds: 2.0, fps: 24)
+        try Self.generateTestAuroraLoop(to: videoURL, durationSeconds: 2.0, fps: 24)
         try assertTrue(FileManager.default.fileExists(atPath: videoURL.path), "演示 MP4 未生成")
 
         let libDir = tmpDir.appendingPathComponent("lib_store", isDirectory: true)
@@ -266,7 +266,7 @@ private enum SelfTestRunner {
         try assertTrue(decodedLegacySaver?.kind == .video && decodedLegacySaver?.title == "旧版极光", "旧版 saver_config.json 兼容解码失败")
 
         let sampleVideo = tmpLib.appendingPathComponent("saver_sample.mp4")
-        try SampleVideoGenerator.generateAuroraLoop(to: sampleVideo, durationSeconds: 2.0, fps: 24)
+        try Self.generateTestAuroraLoop(to: sampleVideo, durationSeconds: 2.0, fps: 24)
         let importedVideo = try lib.importVideo(from: sampleVideo, customTitle: "屏保测试视频")
 
         let writtenPayload = try saverService.syncActiveWallpaper(item: importedVideo, settings: lib.settings)
@@ -402,7 +402,7 @@ private enum SelfTestRunner {
         try FileManager.default.createDirectory(at: scenePkgDir, withIntermediateDirectories: true)
 
         let mp4URL = validPkgDir.appendingPathComponent("aurora_4k_loop.mp4")
-        try SampleVideoGenerator.generateAuroraLoop(to: mp4URL, durationSeconds: 2.2, fps: 24)
+        try Self.generateTestAuroraLoop(to: mp4URL, durationSeconds: 2.2, fps: 24)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
@@ -451,7 +451,7 @@ private enum SelfTestRunner {
 
         // Validate legacy media/ workshop item migration to target downloads directory
         let legacyTmpURL = tmpRoot.appendingPathComponent("legacy_src.mp4")
-        try SampleVideoGenerator.generateAuroraLoop(to: legacyTmpURL, durationSeconds: 1.8, fps: 24)
+        try Self.generateTestAuroraLoop(to: legacyTmpURL, durationSeconds: 1.8, fps: 24)
         let legacyItem = try lib.importVideo(from: legacyTmpURL, customTitle: "旧版缓存/工坊壁纸", workshopItemID: "3099887766")
         try assertTrue((legacyItem.videoPath ?? "").hasPrefix(lib.mediaDirectory.path), "旧版默认导入应位于 media/ 目录")
         let migratedWIDs = lib.migrateWorkshopVideos(to: wsDownloadDir)
@@ -465,8 +465,56 @@ private enum SelfTestRunner {
 
         // Regression test: minimizing any window fires didChangeScreenParametersNotification without screen frame changes
         let mainFrame = NSRect(x: 0, y: 0, width: 1470, height: 956)
-        try assertTrue(!DesktopWindowManager.shouldRebuildScreens(existingFrames: [mainFrame], currentFrames: [mainFrame]), "相同屏幕 Frame 不应销毁重建桌面壁纸窗口（防止最小化黑闪）")
-        try assertTrue(DesktopWindowManager.shouldRebuildScreens(existingFrames: [mainFrame], currentFrames: [NSRect(x: 0, y: 0, width: 1920, height: 1080)]), "显示器分辨率或外接屏变化时应触发桌面窗口重建")
+        try assertTrue(
+            !DesktopWindowManager.shouldRebuildScreens(existingFrames: [mainFrame], currentFrames: [mainFrame]),
+            "相同屏幕 Frame 不应销毁重建桌面壁纸窗口（防止最小化黑闪）"
+        )
+        try assertTrue(
+            DesktopWindowManager.shouldRebuildScreens(existingFrames: [mainFrame], currentFrames: [NSRect(x: 0, y: 0, width: 1920, height: 1080)]),
+            "显示器分辨率或外接屏变化时应触发桌面窗口重建"
+        )
+        try assertTrue(
+            DesktopWindowManager.shouldRebuildScreens(
+                existingFrames: [mainFrame],
+                currentFrames: [mainFrame],
+                existingKeys: ["disp-1"],
+                currentKeys: ["disp-2"]
+            ),
+            "显示器稳定 Key 变化时应触发桌面窗口重建"
+        )
+
+        // 3b. Multi-monitor independent wallpaper persistence, fallback & deletion cleanup
+        let multiDir = tmpRoot.appendingPathComponent("multi_disp_lib", isDirectory: true)
+        let multiLib = WallpaperLibrary(customDirectory: multiDir)
+        let vidAURL = tmpRoot.appendingPathComponent("disp_a.mp4")
+        let vidBURL = tmpRoot.appendingPathComponent("disp_b.mp4")
+        try Self.generateTestAuroraLoop(to: vidAURL, durationSeconds: 1.5, fps: 24)
+        try Self.generateTestAuroraLoop(to: vidBURL, durationSeconds: 2.0, fps: 24)
+        let itemA = try multiLib.importVideo(from: vidAURL, customTitle: "主屏壁纸A")
+        let itemB = try multiLib.importVideo(from: vidBURL, customTitle: "副屏壁纸B")
+        multiLib.setWallpaper(id: itemA.id, forDisplayKey: "disp-main")
+        multiLib.setWallpaper(id: itemB.id, forDisplayKey: "disp-ext-2")
+
+        let multiLibReloaded = WallpaperLibrary(customDirectory: multiDir)
+        try assertTrue(
+            multiLibReloaded.wallpaper(forDisplayKey: "disp-main")?.id == itemA.id
+                && multiLibReloaded.wallpaper(forDisplayKey: "disp-ext-2")?.id == itemB.id
+                && multiLibReloaded.wallpaper(forDisplayKey: "disp-unknown")?.id == itemA.id,
+            "多显示器独立壁纸持久化与默认回退校验失败"
+        )
+        let mockDisplays = [
+            DisplayDescriptor(key: "disp-main", index: 1, localizedName: "内建视网膜", resolutionText: "2940×1912", isMain: true),
+            DisplayDescriptor(key: "disp-ext-2", index: 2, localizedName: "外接 4K", resolutionText: "3840×2160", isMain: false),
+        ]
+        try assertTrue(
+            multiLibReloaded.assignedDisplayBadges(forWallpaperID: itemA.id, displays: mockDisplays) == ["主屏"]
+                && multiLibReloaded.assignedDisplayBadges(forWallpaperID: itemB.id, displays: mockDisplays) == ["副屏 2"],
+            "多显示器壁纸角标计算异常"
+        )
+        try assertTrue(multiLibReloaded.removeWallpaper(id: itemB.id), "删除副屏壁纸失败")
+        try assertTrue(multiLibReloaded.settings.displayWallpaperIds["disp-ext-2"] == nil, "删除壁纸后应清理悬空的多显示器覆盖记录")
+        multiLibReloaded.setWallpaper(id: itemA.id, forDisplayKey: nil)
+        try assertTrue(multiLibReloaded.settings.displayWallpaperIds.isEmpty, "应用到全部显示器应清空多屏独立覆盖记录")
 
         // 4. Validate native browse URL builder, age rating filters, web session cookies & HTML parser
         let browseURL = SteamWorkshopService.buildBrowsePageURL(searchText: "aurora", sort: .trend, category: .allVideo, ageFilter: .defaultFilter, page: 2)
@@ -1085,7 +1133,11 @@ private enum SelfTestRunner {
             // 1. Light gallery empty state (default 980x650) with native macOS window frame
             win.appearance = NSAppearance(named: .aqua)
             win.setContentSize(NSSize(width: 980, height: 650))
-            ctrl.galleryPanel.reload(items: lib.items, activeID: lib.activeWallpaper()?.id)
+            let uiDisplays = [
+                DisplayDescriptor(key: "disp-main", index: 1, localizedName: "Built-in Retina", resolutionText: "2940×1912", isMain: true),
+                DisplayDescriptor(key: "disp-ext-2", index: 2, localizedName: "Studio Display", resolutionText: "5120×2880", isMain: false),
+            ]
+            ctrl.galleryPanel.reload(items: lib.items, activeID: lib.activeWallpaper()?.id, displays: uiDisplays, displayAssignments: [:])
             ctrl.performancePanel.applyPolicy(lib.settings.powerPolicy)
             ctrl.playbackPanel.updateValues(settings: lib.settings)
             ctrl.updateFooterTelemetry(activeSnap, manualPaused: false)
@@ -1093,12 +1145,21 @@ private enum SelfTestRunner {
             ctrl.selectTab(.gallery)
             try snapView("fig01_gallery_light.png")
 
-            // 2. Import generated sample video and show gallery card
+            // 2. Import two test videos and demonstrate multi-monitor assignment badges
             let sampleMp4 = tmpLib.appendingPathComponent("aurora_demo_loop.mp4")
-            try SampleVideoGenerator.generateAuroraLoop(to: sampleMp4, durationSeconds: 2.5, fps: 24)
+            try Self.generateTestAuroraLoop(to: sampleMp4, durationSeconds: 2.5, fps: 24)
             let importedVideo = try lib.importVideo(from: sampleMp4, customTitle: "极光循环演示视频 (720p)")
-            lib.setActiveWallpaper(id: importedVideo.id)
-            ctrl.galleryPanel.reload(items: lib.items, activeID: importedVideo.id)
+            let sampleMp4Second = tmpLib.appendingPathComponent("aurora_demo_second.mp4")
+            try Self.generateTestAuroraLoop(to: sampleMp4Second, durationSeconds: 1.8, fps: 24)
+            let secondVideo = try lib.importVideo(from: sampleMp4Second, customTitle: "外接屏演示视频 (720p)")
+            lib.setWallpaper(id: importedVideo.id, forDisplayKey: "disp-main")
+            lib.setWallpaper(id: secondVideo.id, forDisplayKey: "disp-ext-2")
+            ctrl.galleryPanel.reload(
+                items: lib.items,
+                activeID: importedVideo.id,
+                displays: uiDisplays,
+                displayAssignments: lib.settings.displayWallpaperIds
+            )
             try snapView("fig02_gallery_video_imported.png")
 
             // 3. Resize test small -> wide (1140x680)
@@ -1276,6 +1337,84 @@ private enum SelfTestRunner {
         } catch {
             fputs("[UI_VERIFY_FAIL] \(error.localizedDescription)\n", stderr)
             return false
+        }
+    }
+
+    /// Test-only synthetic H.264 generator used exclusively by --self-test and --verify-ui.
+    private static func generateTestAuroraLoop(to outputURL: URL, durationSeconds: Double = 2.0, fps: Int32 = 24) throws {
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try FileManager.default.removeItem(at: outputURL)
+        }
+        let width = 1280
+        let height = 720
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 1_500_000,
+                AVVideoMaxKeyFrameIntervalKey: Int(fps)
+            ]
+        ])
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            ]
+        )
+        guard writer.canAdd(input) else {
+            throw NSError(domain: "SelfTest", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法初始化测试视频编码输入"])
+        }
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        let totalFrames = max(24, Int((durationSeconds * Double(fps)).rounded()))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        for frameIdx in 0..<totalFrames {
+            while !input.isReadyForMoreMediaData {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            guard let pool = adaptor.pixelBufferPool else { break }
+            var pbOpt: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbOpt)
+            guard let pb = pbOpt else { continue }
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb),
+               let ctx = CGContext(
+                   data: base,
+                   width: width,
+                   height: height,
+                   bitsPerComponent: 8,
+                   bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                   space: colorSpace,
+                   bitmapInfo: bitmapInfo
+               ) {
+                let phase = Double(frameIdx) / Double(totalFrames)
+                let colors = [
+                    CGColor(red: 0.07, green: 0.11, blue: 0.17, alpha: 1.0),
+                    CGColor(red: 0.14 + 0.05 * sin(phase * 6.28), green: 0.28 + 0.05 * cos(phase * 6.28), blue: 0.34, alpha: 1.0),
+                ] as CFArray
+                if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 1.0]) {
+                    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: CGFloat(height)), end: CGPoint(x: CGFloat(width), y: 0), options: [])
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+            adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(frameIdx), timescale: fps))
+        }
+        input.markAsFinished()
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting { sem.signal() }
+        sem.wait()
+        if writer.status == .failed {
+            throw writer.error ?? NSError(domain: "SelfTest", code: 3, userInfo: [NSLocalizedDescriptionKey: "测试视频编码失败"])
         }
     }
 }

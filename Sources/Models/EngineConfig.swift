@@ -210,8 +210,25 @@ struct SharedScreenSaverPayload: Codable, Equatable {
     }
 }
 
+struct DisplayDescriptor: Equatable {
+    let key: String
+    let index: Int
+    let localizedName: String
+    let resolutionText: String
+    let isMain: Bool
+
+    var shortBadge: String {
+        isMain ? "主屏" : "副屏 \(index)"
+    }
+
+    var displayMenuTitle: String {
+        "\(shortBadge) · \(localizedName) (\(resolutionText))"
+    }
+}
+
 struct EngineSettings: Codable, Equatable {
     var activeWallpaperId: String
+    var displayWallpaperIds: [String: String]
     var powerPolicy: PowerPolicy
     var clockOverlay: OverlayClockConfig
     var playlist: PlaylistConfig
@@ -220,6 +237,7 @@ struct EngineSettings: Codable, Equatable {
 
     static let defaultSettings = EngineSettings(
         activeWallpaperId: "",
+        displayWallpaperIds: [:],
         powerPolicy: .lowMemoryDefault,
         clockOverlay: .defaultConfig,
         playlist: .defaultConfig,
@@ -229,6 +247,7 @@ struct EngineSettings: Codable, Equatable {
 
     init(
         activeWallpaperId: String,
+        displayWallpaperIds: [String: String] = [:],
         powerPolicy: PowerPolicy,
         clockOverlay: OverlayClockConfig,
         playlist: PlaylistConfig,
@@ -236,6 +255,7 @@ struct EngineSettings: Codable, Equatable {
         screenSaver: ScreenSaverConfig = .defaultConfig
     ) {
         self.activeWallpaperId = activeWallpaperId
+        self.displayWallpaperIds = displayWallpaperIds
         self.powerPolicy = powerPolicy
         self.clockOverlay = clockOverlay
         self.playlist = playlist
@@ -246,6 +266,7 @@ struct EngineSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         activeWallpaperId = try container.decodeIfPresent(String.self, forKey: .activeWallpaperId) ?? ""
+        displayWallpaperIds = try container.decodeIfPresent([String: String].self, forKey: .displayWallpaperIds) ?? [:]
         powerPolicy = try container.decodeIfPresent(PowerPolicy.self, forKey: .powerPolicy) ?? .lowMemoryDefault
         clockOverlay = try container.decodeIfPresent(OverlayClockConfig.self, forKey: .clockOverlay) ?? .defaultConfig
         playlist = try container.decodeIfPresent(PlaylistConfig.self, forKey: .playlist) ?? .defaultConfig

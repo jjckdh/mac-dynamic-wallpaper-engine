@@ -10,20 +10,30 @@ final class GalleryPanelView: NSView {
 
     private let filterControl = NSSegmentedControl(labels: ["全部", "本地视频", "收藏"], trackingMode: .selectOne, target: nil, action: nil)
     private let importBtn = NSButton(title: "+ 导入视频 (.mp4/.mov)", target: nil, action: nil)
-    private let sampleBtn = NSButton(title: "生成示例视频", target: nil, action: nil)
+
+    private let displayBar = DynamicCardView(frame: .zero)
+    private let displayTargetLabel = NSTextField(labelWithString: "应用目标:")
+    private let displayTargetPopup = NSPopUpButton()
+    private let displayStatusLabel = NSTextField(labelWithString: "")
+    private let syncAllDisplaysBtn = NSButton(title: "同步全部屏幕", target: nil, action: nil)
+
     private let scrollView = NSScrollView()
     private let gridHost = FlippedContentView()
-    private let emptyLabel = NSTextField(wrappingLabelWithString: "暂无壁纸\n请前往「创意工坊」下载视频壁纸，拖入本地视频，或点击右上角「生成示例视频」。")
-    private let hintLabel = ThemePalette.makeSubtitle("提示：可拖入本地 .mp4 / .mov / .m4v 视频自动去重导入，或前往「创意工坊」一键下载视频壁纸。")
+    private let emptyLabel = NSTextField(wrappingLabelWithString: "暂无壁纸\n请前往「创意工坊」下载视频壁纸，拖入本地视频，或点击右上角「+ 导入视频」。")
+    private let hintLabel = ThemePalette.makeSubtitle("提示：可拖入本地 .mp4 / .mov / .m4v 视频自动去重导入，支持多显示器分别设置不同壁纸（也可右键卡片单独指定）。")
 
     private var currentItems: [WallpaperItem] = []
     private var currentActiveID: String?
+    private var displays: [DisplayDescriptor] = []
+    private var displayAssignments: [String: String] = [:]
+    private var selectedDisplayKey: String?
 
-    var onSelectWallpaper: ((WallpaperItem) -> Void)?
+    var onSelectWallpaperForDisplay: ((WallpaperItem, String?) -> Void)?
+    var onTargetDisplayChanged: ((String?) -> Void)?
+    var onSyncAllDisplays: (() -> Void)?
     var onToggleFavorite: ((WallpaperItem) -> Void)?
     var onDeleteWallpaper: ((WallpaperItem) -> Void)?
     var onImportVideoURLs: (([URL]) -> Void)?
-    var onGenerateSampleVideo: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -54,10 +64,40 @@ final class GalleryPanelView: NSView {
         importBtn.action = #selector(handleImportClick)
         importBtn.translatesAutoresizingMaskIntoConstraints = false
 
-        sampleBtn.bezelStyle = .rounded
-        sampleBtn.target = self
-        sampleBtn.action = #selector(handleSampleClick)
-        sampleBtn.translatesAutoresizingMaskIntoConstraints = false
+        displayBar.translatesAutoresizingMaskIntoConstraints = false
+
+        displayTargetLabel.translatesAutoresizingMaskIntoConstraints = false
+        displayTargetLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        displayTargetLabel.textColor = .labelColor
+        displayTargetLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        displayTargetPopup.translatesAutoresizingMaskIntoConstraints = false
+        displayTargetPopup.font = NSFont.systemFont(ofSize: 12)
+        displayTargetPopup.target = self
+        displayTargetPopup.action = #selector(handleDisplayTargetChanged)
+        displayTargetPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        displayTargetPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
+
+        displayStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        displayStatusLabel.font = NSFont.systemFont(ofSize: 11.5)
+        displayStatusLabel.textColor = .secondaryLabelColor
+        displayStatusLabel.lineBreakMode = .byTruncatingTail
+        displayStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        syncAllDisplaysBtn.translatesAutoresizingMaskIntoConstraints = false
+        syncAllDisplaysBtn.bezelStyle = .rounded
+        syncAllDisplaysBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        syncAllDisplaysBtn.target = self
+        syncAllDisplaysBtn.action = #selector(handleSyncAllDisplays)
+        syncAllDisplaysBtn.setContentHuggingPriority(.required, for: .horizontal)
+        syncAllDisplaysBtn.isHidden = true
+
+        let displayRow = NSStackView(views: [displayTargetLabel, displayTargetPopup, displayStatusLabel, syncAllDisplaysBtn])
+        displayRow.orientation = .horizontal
+        displayRow.alignment = .centerY
+        displayRow.spacing = 8
+        displayRow.translatesAutoresizingMaskIntoConstraints = false
+        displayBar.addSubview(displayRow)
 
         gridHost.translatesAutoresizingMaskIntoConstraints = true
 
@@ -84,7 +124,7 @@ final class GalleryPanelView: NSView {
         addSubview(hintLabel)
         addSubview(filterControl)
         addSubview(importBtn)
-        addSubview(sampleBtn)
+        addSubview(displayBar)
         addSubview(scrollView)
         addSubview(emptyLabel)
 
@@ -99,13 +139,19 @@ final class GalleryPanelView: NSView {
             filterControl.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 12),
             filterControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
 
-            sampleBtn.centerYAnchor.constraint(equalTo: filterControl.centerYAnchor),
-            sampleBtn.trailingAnchor.constraint(equalTo: importBtn.leadingAnchor, constant: -8),
-
             importBtn.centerYAnchor.constraint(equalTo: filterControl.centerYAnchor),
             importBtn.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
 
-            scrollView.topAnchor.constraint(equalTo: filterControl.bottomAnchor, constant: 14),
+            displayBar.topAnchor.constraint(equalTo: filterControl.bottomAnchor, constant: 10),
+            displayBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            displayBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+
+            displayRow.topAnchor.constraint(equalTo: displayBar.topAnchor, constant: 7),
+            displayRow.bottomAnchor.constraint(equalTo: displayBar.bottomAnchor, constant: -7),
+            displayRow.leadingAnchor.constraint(equalTo: displayBar.leadingAnchor, constant: 12),
+            displayRow.trailingAnchor.constraint(equalTo: displayBar.trailingAnchor, constant: -12),
+
+            scrollView.topAnchor.constraint(equalTo: displayBar.bottomAnchor, constant: 12),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
@@ -115,12 +161,61 @@ final class GalleryPanelView: NSView {
             emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: scrollView.leadingAnchor, constant: 24),
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: scrollView.trailingAnchor, constant: -24),
         ])
+
+        refreshDisplayTargetControls()
     }
 
-    func reload(items: [WallpaperItem], activeID: String?) {
+    func selectedTargetDisplayKey() -> String? {
+        selectedDisplayKey
+    }
+
+    func reload(
+        items: [WallpaperItem],
+        activeID: String?,
+        displays: [DisplayDescriptor] = [],
+        displayAssignments: [String: String] = [:]
+    ) {
         self.currentItems = items
         self.currentActiveID = activeID
+        self.displays = displays
+        self.displayAssignments = displayAssignments
+        if let selected = selectedDisplayKey, !displays.contains(where: { $0.key == selected }) {
+            selectedDisplayKey = nil
+        }
+        refreshDisplayTargetControls()
         rebuildGrid()
+    }
+
+    private func refreshDisplayTargetControls() {
+        displayTargetPopup.removeAllItems()
+        displayTargetPopup.addItem(withTitle: "全部显示器（同步）")
+        displayTargetPopup.lastItem?.representedObject = ""
+
+        for display in displays {
+            displayTargetPopup.addItem(withTitle: display.displayMenuTitle)
+            displayTargetPopup.lastItem?.representedObject = display.key
+        }
+
+        if let selected = selectedDisplayKey,
+           let idx = displays.firstIndex(where: { $0.key == selected }) {
+            displayTargetPopup.selectItem(at: idx + 1)
+        } else {
+            displayTargetPopup.selectItem(at: 0)
+        }
+
+        let validOverrideKeys = displayAssignments.keys.filter { key in
+            displays.contains(where: { $0.key == key })
+        }
+        let hasOverrides = !displayAssignments.isEmpty
+        syncAllDisplaysBtn.isHidden = !hasOverrides
+
+        if displays.count <= 1 {
+            displayStatusLabel.stringValue = "当前 1 台显示器（外接副屏后可分别指定不同壁纸）"
+        } else if !validOverrideKeys.isEmpty {
+            displayStatusLabel.stringValue = "多屏独立模式：\(displays.count) 台显示器（已单独指定 \(validOverrideKeys.count) 台）"
+        } else {
+            displayStatusLabel.stringValue = "已检测到 \(displays.count) 台显示器（选择上方目标后点击卡片单独设置）"
+        }
     }
 
     override func layout() {
@@ -136,6 +231,21 @@ final class GalleryPanelView: NSView {
         rebuildGrid()
     }
 
+    @objc private func handleDisplayTargetChanged() {
+        if let raw = displayTargetPopup.selectedItem?.representedObject as? String, !raw.isEmpty {
+            selectedDisplayKey = raw
+        } else {
+            selectedDisplayKey = nil
+        }
+        rebuildGrid()
+        onTargetDisplayChanged?(selectedDisplayKey)
+    }
+
+    @objc private func handleSyncAllDisplays() {
+        selectedDisplayKey = nil
+        onSyncAllDisplays?()
+    }
+
     private func filteredItems() -> [WallpaperItem] {
         let mode = FilterKind(rawValue: filterControl.selectedSegment) ?? .all
         switch mode {
@@ -146,6 +256,20 @@ final class GalleryPanelView: NSView {
         }
     }
 
+    private func assignedBadges(forWallpaperID wallpaperID: String) -> [String] {
+        guard displays.count > 1 || !displayAssignments.isEmpty else {
+            return []
+        }
+        var badges: [String] = []
+        for display in displays {
+            let effectiveID = displayAssignments[display.key] ?? currentActiveID
+            if effectiveID == wallpaperID {
+                badges.append(display.shortBadge)
+            }
+        }
+        return badges
+    }
+
     private func rebuildGrid() {
         gridHost.subviews.forEach { $0.removeFromSuperview() }
         let items = filteredItems()
@@ -154,12 +278,29 @@ final class GalleryPanelView: NSView {
             let mode = FilterKind(rawValue: filterControl.selectedSegment) ?? .all
             emptyLabel.stringValue = (mode == .favorite)
                 ? "暂无收藏壁纸\n点击卡片上的星标 ☆ 即可加入收藏。"
-                : "暂无壁纸\n请前往「创意工坊」下载视频壁纸，拖入本地视频，或点击右上角「生成示例视频」。"
+                : "暂无壁纸\n请前往「创意工坊」下载视频壁纸，拖入本地视频，或点击右上角「+ 导入视频」。"
         }
+
+        let highlightedID: String?
+        if let targetKey = selectedDisplayKey {
+            highlightedID = displayAssignments[targetKey] ?? currentActiveID
+        } else {
+            highlightedID = currentActiveID
+        }
+
         for item in items {
-            let card = WallpaperCardView(item: item, isSelected: item.id == currentActiveID)
+            let card = WallpaperCardView(
+                item: item,
+                isSelected: item.id == highlightedID,
+                assignedDisplays: assignedBadges(forWallpaperID: item.id),
+                availableDisplays: displays
+            )
             card.onSelect = { [weak self] picked in
-                self?.onSelectWallpaper?(picked)
+                guard let self else { return }
+                self.onSelectWallpaperForDisplay?(picked, self.selectedDisplayKey)
+            }
+            card.onAssignToDisplay = { [weak self] picked, displayKey in
+                self?.onSelectWallpaperForDisplay?(picked, displayKey)
             }
             card.onToggleFavorite = { [weak self] picked in
                 self?.onToggleFavorite?(picked)
@@ -201,10 +342,6 @@ final class GalleryPanelView: NSView {
         if panel.runModal() == .OK {
             onImportVideoURLs?(panel.urls)
         }
-    }
-
-    @objc private func handleSampleClick() {
-        onGenerateSampleVideo?()
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {

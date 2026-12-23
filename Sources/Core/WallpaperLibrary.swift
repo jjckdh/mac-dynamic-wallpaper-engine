@@ -90,14 +90,30 @@ final class WallpaperLibrary {
             saveCatalog()
         }
 
+        var settingsDirty = false
         if items.isEmpty {
             if !settings.activeWallpaperId.isEmpty {
                 settings.activeWallpaperId = ""
-                saveSettings()
+                settingsDirty = true
             }
-        } else if items.first(where: { $0.id == settings.activeWallpaperId }) == nil,
-                  let first = items.first {
-            settings.activeWallpaperId = first.id
+            if !settings.displayWallpaperIds.isEmpty {
+                settings.displayWallpaperIds.removeAll()
+                settingsDirty = true
+            }
+        } else {
+            if items.first(where: { $0.id == settings.activeWallpaperId }) == nil,
+               let first = items.first {
+                settings.activeWallpaperId = first.id
+                settingsDirty = true
+            }
+            let validIDs = Set(items.map(\.id))
+            let pruned = settings.displayWallpaperIds.filter { validIDs.contains($0.value) }
+            if pruned.count != settings.displayWallpaperIds.count {
+                settings.displayWallpaperIds = pruned
+                settingsDirty = true
+            }
+        }
+        if settingsDirty {
             saveSettings()
         }
     }
@@ -125,10 +141,62 @@ final class WallpaperLibrary {
         return items.first
     }
 
+    func wallpaper(forDisplayKey displayKey: String?) -> WallpaperItem? {
+        if let key = displayKey,
+           let assignedID = settings.displayWallpaperIds[key],
+           let match = items.first(where: { $0.id == assignedID }) {
+            return match
+        }
+        return activeWallpaper()
+    }
+
+    func perDisplayWallpapers() -> [String: WallpaperItem] {
+        var result: [String: WallpaperItem] = [:]
+        for (displayKey, wallpaperID) in settings.displayWallpaperIds {
+            if let match = items.first(where: { $0.id == wallpaperID }) {
+                result[displayKey] = match
+            }
+        }
+        return result
+    }
+
     func setActiveWallpaper(id: String) {
         guard items.contains(where: { $0.id == id }) else { return }
         settings.activeWallpaperId = id
         saveSettings()
+    }
+
+    func setWallpaper(id: String, forDisplayKey displayKey: String?) {
+        guard items.contains(where: { $0.id == id }) else { return }
+        if let key = displayKey, !key.isEmpty {
+            settings.displayWallpaperIds[key] = id
+            if settings.activeWallpaperId.isEmpty {
+                settings.activeWallpaperId = id
+            }
+        } else {
+            settings.activeWallpaperId = id
+            settings.displayWallpaperIds.removeAll()
+        }
+        saveSettings()
+    }
+
+    func clearAllDisplayOverrides() {
+        guard !settings.displayWallpaperIds.isEmpty else { return }
+        settings.displayWallpaperIds.removeAll()
+        saveSettings()
+    }
+
+    func assignedDisplayBadges(forWallpaperID id: String, displays: [DisplayDescriptor]) -> [String] {
+        guard displays.count > 1 || !settings.displayWallpaperIds.isEmpty else {
+            return []
+        }
+        var badges: [String] = []
+        for display in displays {
+            if wallpaper(forDisplayKey: display.key)?.id == id {
+                badges.append(display.shortBadge)
+            }
+        }
+        return badges
     }
 
     func toggleFavorite(id: String) {
@@ -148,8 +216,17 @@ final class WallpaperLibrary {
             try? FileManager.default.removeItem(atPath: removed.thumbnailPath)
         }
         items.remove(at: idx)
+        var settingsChanged = false
         if settings.activeWallpaperId == id {
             settings.activeWallpaperId = items.first?.id ?? ""
+            settingsChanged = true
+        }
+        let filteredOverrides = settings.displayWallpaperIds.filter { $0.value != id }
+        if filteredOverrides.count != settings.displayWallpaperIds.count {
+            settings.displayWallpaperIds = filteredOverrides
+            settingsChanged = true
+        }
+        if settingsChanged {
             saveSettings()
         }
         saveCatalog()

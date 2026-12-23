@@ -3,8 +3,11 @@ import AppKit
 final class WallpaperCardView: NSView {
     private let item: WallpaperItem
     private let isSelected: Bool
+    private let assignedDisplays: [String]
+    private let availableDisplays: [DisplayDescriptor]
 
     private let thumbView = NSImageView()
+    private let displayBadgeLabel = NSTextField(labelWithString: "")
     private let badgeLabel: NSTextField
     private let favButton = NSButton()
     private let deleteButton = NSButton()
@@ -12,12 +15,20 @@ final class WallpaperCardView: NSView {
     private let metaLabel = NSTextField(labelWithString: "")
 
     var onSelect: ((WallpaperItem) -> Void)?
+    var onAssignToDisplay: ((WallpaperItem, String?) -> Void)?
     var onToggleFavorite: ((WallpaperItem) -> Void)?
     var onDelete: ((WallpaperItem) -> Void)?
 
-    init(item: WallpaperItem, isSelected: Bool) {
+    init(
+        item: WallpaperItem,
+        isSelected: Bool,
+        assignedDisplays: [String] = [],
+        availableDisplays: [DisplayDescriptor] = []
+    ) {
         self.item = item
         self.isSelected = isSelected
+        self.assignedDisplays = assignedDisplays
+        self.availableDisplays = availableDisplays
         self.badgeLabel = ThemePalette.makePillLabel(item.kind.displayLabel, tint: ThemePalette.indigoAccent)
         super.init(frame: NSRect(x: 0, y: 0, width: 224, height: 182))
         translatesAutoresizingMaskIntoConstraints = true
@@ -43,6 +54,19 @@ final class WallpaperCardView: NSView {
         thumbView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.85).cgColor
         if !item.thumbnailPath.isEmpty, let img = NSImage(contentsOfFile: item.thumbnailPath) {
             thumbView.image = img
+        }
+
+        displayBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        displayBadgeLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        displayBadgeLabel.textColor = .white
+        displayBadgeLabel.wantsLayer = true
+        displayBadgeLabel.layer?.backgroundColor = ThemePalette.tealAccent.withAlphaComponent(0.88).cgColor
+        displayBadgeLabel.layer?.cornerRadius = 5
+        if assignedDisplays.isEmpty {
+            displayBadgeLabel.isHidden = true
+        } else {
+            displayBadgeLabel.stringValue = "  " + assignedDisplays.joined(separator: " · ") + "  "
+            displayBadgeLabel.isHidden = false
         }
 
         favButton.translatesAutoresizingMaskIntoConstraints = false
@@ -76,6 +100,7 @@ final class WallpaperCardView: NSView {
         metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         addSubview(thumbView)
+        addSubview(displayBadgeLabel)
         addSubview(badgeLabel)
         addSubview(favButton)
         addSubview(deleteButton)
@@ -87,6 +112,10 @@ final class WallpaperCardView: NSView {
             thumbView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             thumbView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             thumbView.heightAnchor.constraint(equalToConstant: 100),
+
+            displayBadgeLabel.trailingAnchor.constraint(equalTo: thumbView.trailingAnchor, constant: -6),
+            displayBadgeLabel.bottomAnchor.constraint(equalTo: thumbView.bottomAnchor, constant: -6),
+            displayBadgeLabel.heightAnchor.constraint(equalToConstant: 18),
 
             badgeLabel.topAnchor.constraint(equalTo: thumbView.bottomAnchor, constant: 8),
             badgeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
@@ -110,6 +139,46 @@ final class WallpaperCardView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onSelect?(item)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let contextMenu = NSMenu()
+
+        let applyAllItem = NSMenuItem(title: "应用到全部显示器（同步）", action: #selector(handleAssignAll), keyEquivalent: "")
+        applyAllItem.target = self
+        contextMenu.addItem(applyAllItem)
+
+        for display in availableDisplays {
+            let dispItem = NSMenuItem(
+                title: "仅应用到 \(display.displayMenuTitle)",
+                action: #selector(handleAssignSpecific(_:)),
+                keyEquivalent: ""
+            )
+            dispItem.target = self
+            dispItem.representedObject = display.key
+            contextMenu.addItem(dispItem)
+        }
+
+        contextMenu.addItem(.separator())
+
+        let favItem = NSMenuItem(title: item.isFavorite ? "取消收藏" : "加入收藏", action: #selector(handleFav), keyEquivalent: "")
+        favItem.target = self
+        contextMenu.addItem(favItem)
+
+        let delItem = NSMenuItem(title: "删除壁纸", action: #selector(handleDelete), keyEquivalent: "")
+        delItem.target = self
+        contextMenu.addItem(delItem)
+
+        return contextMenu
+    }
+
+    @objc private func handleAssignAll() {
+        onAssignToDisplay?(item, nil)
+    }
+
+    @objc private func handleAssignSpecific(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String, !key.isEmpty else { return }
+        onAssignToDisplay?(item, key)
     }
 
     @objc private func handleFav() {

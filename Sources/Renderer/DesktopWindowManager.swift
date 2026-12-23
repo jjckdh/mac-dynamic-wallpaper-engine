@@ -12,21 +12,32 @@ private final class DesktopWallpaperWindow: NSWindow {
 
 final class DesktopWindowManager {
     private struct DisplayHost {
+        let displayKey: String
+        let isMain: Bool
         let window: DesktopWallpaperWindow
         let screenFrame: NSRect
         let container: NSView
         var videoView: VideoWallpaperView?
+        var currentWallpaperID: String?
         let clockOverlay: DesktopClockOverlay
     }
 
     private var hosts: [DisplayHost] = []
-    private var currentWallpaper: WallpaperItem?
+    private var defaultWallpaper: WallpaperItem?
+    private var perDisplayWallpapers: [String: WallpaperItem] = [:]
     private var settings: EngineSettings
     private var effectiveFPS: Int
     private var isPaused: Bool = false
 
-    init(initialWallpaper: WallpaperItem?, settings: EngineSettings) {
-        self.currentWallpaper = initialWallpaper
+    var onScreensChanged: (([DisplayDescriptor]) -> Void)?
+
+    init(
+        initialWallpaper: WallpaperItem?,
+        perDisplayWallpapers: [String: WallpaperItem] = [:],
+        settings: EngineSettings
+    ) {
+        self.defaultWallpaper = initialWallpaper
+        self.perDisplayWallpapers = perDisplayWallpapers
         self.settings = settings
         self.effectiveFPS = settings.powerPolicy.targetFPS
         NotificationCenter.default.addObserver(
@@ -50,6 +61,51 @@ final class DesktopWindowManager {
         teardownAllHosts()
     }
 
+    static func currentDisplays() -> [DisplayDescriptor] {
+        enumerateScreens().map(\.descriptor)
+    }
+
+    private static func enumerateScreens() -> [(screen: NSScreen, descriptor: DisplayDescriptor)] {
+        let screens = NSScreen.screens
+        var occurrences: [String: Int] = [:]
+        var result: [(screen: NSScreen, descriptor: DisplayDescriptor)] = []
+        result.reserveCapacity(screens.count)
+
+        for (idx, screen) in screens.enumerated() {
+            let displayID: CGDirectDisplayID
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                displayID = CGDirectDisplayID(num.uint32Value)
+            } else {
+                displayID = CGMainDisplayID()
+            }
+
+            let vendor = CGDisplayVendorNumber(displayID)
+            let model = CGDisplayModelNumber(displayID)
+            let serial = CGDisplaySerialNumber(displayID)
+            let baseKey = "disp-\(vendor)-\(model)-\(serial)"
+            let count = (occurrences[baseKey] ?? 0) + 1
+            occurrences[baseKey] = count
+            let key = count == 1 ? baseKey : "\(baseKey)#\(count)"
+
+            let isMain = (CGDisplayIsMain(displayID) != 0) || (screens.count == 1)
+            let scale = screen.backingScaleFactor
+            let pxW = Int((screen.frame.width * scale).rounded())
+            let pxH = Int((screen.frame.height * scale).rounded())
+            let rawName = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let localizedName = rawName.isEmpty ? (isMain ? "主显示器" : "外接显示器 \(idx + 1)") : rawName
+
+            let descriptor = DisplayDescriptor(
+                key: key,
+                index: idx + 1,
+                localizedName: localizedName,
+                resolutionText: "\(pxW)×\(pxH)",
+                isMain: isMain
+            )
+            result.append((screen: screen, descriptor: descriptor))
+        }
+        return result
+    }
+
     func start() {
         rebuildDesktopWindows()
     }
@@ -59,8 +115,13 @@ final class DesktopWindowManager {
     }
 
     func applyWallpaper(_ item: WallpaperItem?) {
-        currentWallpaper = item
-        guard item != nil else {
+        applyWallpapers(defaultWallpaper: item, perDisplay: [:])
+    }
+
+    func applyWallpapers(defaultWallpaper: WallpaperItem?, perDisplay: [String: WallpaperItem]) {
+        self.defaultWallpaper = defaultWallpaper
+        self.perDisplayWallpapers = perDisplay
+        guard defaultWallpaper != nil || !perDisplay.isEmpty else {
             teardownAllHosts()
             return
         }
@@ -76,9 +137,11 @@ final class DesktopWindowManager {
         self.effectiveFPS = effectiveFPS
         self.isPaused = paused
 
-        for host in hosts {
+        let hasMainHost = hosts.contains(where: \.isMain)
+        for (idx, host) in hosts.enumerated() {
+            let allowAudio = host.isMain || (!hasMainHost && idx == 0)
             host.videoView?.applyBufferDuration(newSettings.powerPolicy.videoBufferSeconds)
-            host.videoView?.applyPlaybackConfig(newSettings.playback)
+            host.videoView?.applyPlaybackConfig(playbackConfig(forHostAllowingAudio: allowAudio))
             host.videoView?.setPaused(paused)
             host.clockOverlay.updateConfig(newSettings.clockOverlay, paused: paused)
         }
@@ -99,7 +162,7 @@ final class DesktopWindowManager {
 
     func trimCaches() {
         autoreleasepool {
-            if currentWallpaper == nil {
+            if defaultWallpaper == nil && perDisplayWallpapers.isEmpty {
                 teardownAllHosts()
             } else if isPaused {
                 rebindRenderersInHosts()
@@ -123,11 +186,34 @@ final class DesktopWindowManager {
         return false
     }
 
+    static func shouldRebuildScreens(
+        existingFrames: [NSRect],
+        currentFrames: [NSRect],
+        existingKeys: [String],
+        currentKeys: [String]
+    ) -> Bool {
+        if existingKeys != currentKeys {
+            return true
+        }
+        return shouldRebuildScreens(existingFrames: existingFrames, currentFrames: currentFrames)
+    }
+
     @objc private func handleScreenChange() {
-        guard currentWallpaper != nil else { return }
-        let currentFrames = NSScreen.screens.map { $0.frame }
-        let existingFrames = hosts.map { $0.screenFrame }
-        guard Self.shouldRebuildScreens(existingFrames: existingFrames, currentFrames: currentFrames) else {
+        let entries = Self.enumerateScreens()
+        onScreensChanged?(entries.map(\.descriptor))
+        guard defaultWallpaper != nil || !perDisplayWallpapers.isEmpty else { return }
+
+        let currentFrames = entries.map { $0.screen.frame }
+        let currentKeys = entries.map { $0.descriptor.key }
+        let existingFrames = hosts.map(\.screenFrame)
+        let existingKeys = hosts.map(\.displayKey)
+
+        guard Self.shouldRebuildScreens(
+            existingFrames: existingFrames,
+            currentFrames: currentFrames,
+            existingKeys: existingKeys,
+            currentKeys: currentKeys
+        ) else {
             reassertDesktopWindows()
             return
         }
@@ -142,13 +228,34 @@ final class DesktopWindowManager {
         }
     }
 
+    private func resolvedWallpaper(for displayKey: String) -> WallpaperItem? {
+        perDisplayWallpapers[displayKey] ?? defaultWallpaper
+    }
+
+    private func playbackConfig(forHostAllowingAudio allowAudio: Bool) -> PlaybackConfig {
+        if allowAudio || settings.playback.muted {
+            return settings.playback
+        }
+        return PlaybackConfig(
+            muted: true,
+            volume: 0.0,
+            rate: settings.playback.rate,
+            fillMode: settings.playback.fillMode
+        )
+    }
+
     private func rebuildDesktopWindows() {
         teardownAllHosts()
-        guard currentWallpaper != nil else { return }
-        let screens = NSScreen.screens
+        guard defaultWallpaper != nil || !perDisplayWallpapers.isEmpty else { return }
+        let entries = Self.enumerateScreens()
+        let hasMainScreen = entries.contains { $0.descriptor.isMain }
         let desktopLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) - 1)
 
-        for screen in screens {
+        for (idx, entry) in entries.enumerated() {
+            let screen = entry.screen
+            let descriptor = entry.descriptor
+            let allowAudio = descriptor.isMain || (!hasMainScreen && idx == 0)
+
             let win = DesktopWallpaperWindow(
                 contentRect: screen.frame,
                 styleMask: [.borderless],
@@ -179,13 +286,16 @@ final class DesktopWindowManager {
             container.addSubview(clock)
 
             var host = DisplayHost(
+                displayKey: descriptor.key,
+                isMain: descriptor.isMain,
                 window: win,
                 screenFrame: screen.frame,
                 container: container,
                 videoView: nil,
+                currentWallpaperID: nil,
                 clockOverlay: clock
             )
-            attachRenderer(to: &host)
+            attachRenderer(to: &host, allowAudio: allowAudio)
             clock.removeFromSuperview()
             container.addSubview(clock)
             clock.updateConfig(settings.clockOverlay, paused: isPaused)
@@ -196,43 +306,72 @@ final class DesktopWindowManager {
     }
 
     private func rebindRenderersInHosts() {
+        let hasMainHost = hosts.contains(where: \.isMain)
         for idx in hosts.indices {
             hosts[idx].videoView?.teardown()
             hosts[idx].videoView?.removeFromSuperview()
             hosts[idx].videoView = nil
+            hosts[idx].currentWallpaperID = nil
 
-            attachRenderer(to: &hosts[idx])
+            let allowAudio = hosts[idx].isMain || (!hasMainHost && idx == 0)
+            attachRenderer(to: &hosts[idx], allowAudio: allowAudio)
             hosts[idx].clockOverlay.removeFromSuperview()
             hosts[idx].container.addSubview(hosts[idx].clockOverlay)
             hosts[idx].clockOverlay.updateConfig(settings.clockOverlay, paused: isPaused)
         }
     }
 
-    private func attachRenderer(to host: inout DisplayHost) {
+    private func attachRenderer(to host: inout DisplayHost, allowAudio: Bool) {
         let bounds = host.container.bounds
         let vv = VideoWallpaperView(frame: bounds)
         vv.autoresizingMask = [.width, .height]
-        if let path = currentWallpaper?.videoPath, FileManager.default.fileExists(atPath: path) {
+        let target = resolvedWallpaper(for: host.displayKey)
+        if let path = target?.videoPath, FileManager.default.fileExists(atPath: path) {
             vv.loadVideo(
                 path: path,
                 bufferSeconds: settings.powerPolicy.videoBufferSeconds,
-                playback: settings.playback,
+                playback: playbackConfig(forHostAllowingAudio: allowAudio),
                 paused: isPaused
             )
+            host.currentWallpaperID = target?.id
+        } else {
+            host.currentWallpaperID = nil
         }
         host.container.addSubview(vv)
         host.videoView = vv
     }
 
     private func updateActiveRendererContent() {
-        for host in hosts {
-            if let path = currentWallpaper?.videoPath, FileManager.default.fileExists(atPath: path) {
-                host.videoView?.loadVideo(
-                    path: path,
-                    bufferSeconds: settings.powerPolicy.videoBufferSeconds,
-                    playback: settings.playback,
-                    paused: isPaused
-                )
+        let hasMainHost = hosts.contains(where: \.isMain)
+        for idx in hosts.indices {
+            let target = resolvedWallpaper(for: hosts[idx].displayKey)
+            let allowAudio = hosts[idx].isMain || (!hasMainHost && idx == 0)
+            let targetPlayback = playbackConfig(forHostAllowingAudio: allowAudio)
+
+            guard target?.id != hosts[idx].currentWallpaperID else {
+                hosts[idx].videoView?.applyPlaybackConfig(targetPlayback)
+                hosts[idx].videoView?.setPaused(isPaused)
+                continue
+            }
+
+            if let path = target?.videoPath, FileManager.default.fileExists(atPath: path) {
+                if hosts[idx].videoView == nil {
+                    attachRenderer(to: &hosts[idx], allowAudio: allowAudio)
+                    hosts[idx].clockOverlay.removeFromSuperview()
+                    hosts[idx].container.addSubview(hosts[idx].clockOverlay)
+                    hosts[idx].clockOverlay.updateConfig(settings.clockOverlay, paused: isPaused)
+                } else {
+                    hosts[idx].videoView?.loadVideo(
+                        path: path,
+                        bufferSeconds: settings.powerPolicy.videoBufferSeconds,
+                        playback: targetPlayback,
+                        paused: isPaused
+                    )
+                    hosts[idx].currentWallpaperID = target?.id
+                }
+            } else {
+                hosts[idx].videoView?.teardown()
+                hosts[idx].currentWallpaperID = nil
             }
         }
     }
