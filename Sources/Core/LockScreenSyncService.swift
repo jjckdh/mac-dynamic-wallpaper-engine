@@ -57,7 +57,12 @@ final class LockScreenSyncService {
                 generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
 
                 let requestTime = CMTime(seconds: targetSeconds, preferredTimescale: 600)
-                let (cgImage, _) = try await generator.image(at: requestTime)
+                let cgImage: CGImage
+                if #available(macOS 13.0, *) {
+                    (cgImage, _) = try await generator.image(at: requestTime)
+                } else {
+                    cgImage = try generator.copyCGImage(at: requestTime, actualTime: nil)
+                }
 
                 let bitmap = NSBitmapImageRep(cgImage: cgImage)
                 let usePNG = destinationURL.pathExtension.lowercased() == "png"

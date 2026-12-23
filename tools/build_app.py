@@ -3,6 +3,8 @@
 
 import math
 import os
+import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -20,6 +22,20 @@ EXEC_NAME = "MacDynamicWallpaperEngine"
 SAVER_NAME = "MacDynamicWallpaper.saver"
 SAVER_EXEC = "MacDynamicWallpaperSaver"
 BUNDLE_TITLE = "Mac动态壁纸引擎"
+MIN_MACOS_VERSION = "12.0"
+TARGET_TRIPLE = f"{platform.machine()}-apple-macos{MIN_MACOS_VERSION}"
+
+
+def verify_min_macos_version(binary_path: Path, expected: str = MIN_MACOS_VERSION) -> None:
+    """Verify Mach-O LC_BUILD_VERSION minos matches expected deployment target."""
+    out = subprocess.check_output(["otool", "-l", str(binary_path)], text=True)
+    m = re.search(r"cmd\s+LC_BUILD_VERSION.*?minos\s+([0-9.]+)", out, flags=re.DOTALL)
+    if not m:
+        raise RuntimeError(f"未在 {binary_path} 中找到 LC_BUILD_VERSION minos 字段")
+    actual = m.group(1)
+    if actual != expected:
+        raise RuntimeError(f"{binary_path} 的最低系统版本 minos={actual}，与预期 {expected} 不符")
+    print(f"[校验通过] {binary_path.name} minos={actual} (target={TARGET_TRIPLE})")
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -124,6 +140,8 @@ def build_saver_bundle() -> Path:
         "-swift-version",
         "5",
         "-O",
+        "-target",
+        TARGET_TRIPLE,
         "-parse-as-library",
         "-module-name",
         SAVER_EXEC,
@@ -183,7 +201,7 @@ def build_saver_bundle() -> Path:
   <key>CFBundleVersion</key>
   <string>1.0.0</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>{MIN_MACOS_VERSION}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSPrincipalClass</key>
@@ -225,6 +243,8 @@ def main() -> None:
         "-swift-version",
         "5",
         "-O",
+        "-target",
+        TARGET_TRIPLE,
         "-parse-as-library",
         "-framework",
         "AppKit",
@@ -287,7 +307,7 @@ def main() -> None:
   <key>CFBundleVersion</key>
   <string>1.0.0</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>{MIN_MACOS_VERSION}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
@@ -297,6 +317,10 @@ def main() -> None:
     build_icns(res_dir / "AppIcon.icns")
     shutil.copytree(saver_dir, res_dir / SAVER_NAME, symlinks=True)
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_dir)], check=True)
+
+    verify_min_macos_version(app_dir / "Contents" / "MacOS" / EXEC_NAME)
+    verify_min_macos_version(saver_dir / "Contents" / "MacOS" / SAVER_EXEC)
+    verify_min_macos_version(res_dir / SAVER_NAME / "Contents" / "MacOS" / SAVER_EXEC)
 
     zip_path = DIST_DIR / "Mac动态壁纸引擎-macOS-arm64.zip"
     if zip_path.exists():

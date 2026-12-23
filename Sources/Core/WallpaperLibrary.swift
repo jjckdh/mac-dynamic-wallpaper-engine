@@ -374,8 +374,14 @@ final class WallpaperLibrary {
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 360, height: 220)
             let snapTime = CMTime(seconds: min(0.8, max(0.0, durationSec * 0.2)), preferredTimescale: 600)
-            if let result = try? await gen.image(at: snapTime) {
-                let rep = NSBitmapImageRep(cgImage: result.image)
+            let cgImage: CGImage?
+            if #available(macOS 13.0, *) {
+                cgImage = (try? await gen.image(at: snapTime))?.image
+            } else {
+                cgImage = try? gen.copyCGImage(at: snapTime, actualTime: nil)
+            }
+            if let cgImage {
+                let rep = NSBitmapImageRep(cgImage: cgImage)
                 if let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) {
                     try? jpeg.write(to: thumbURL, options: .atomic)
                 }
