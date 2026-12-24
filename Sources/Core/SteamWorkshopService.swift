@@ -106,22 +106,27 @@ final class SteamWorkshopService {
             }
         }
 
-        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
-        if !appParent.path.contains("/AppTranslocation/")
-            && !appParent.path.hasPrefix("/private/var/folders/")
-            && !appParent.path.hasPrefix("/var/folders/")
-            && fm.isWritableFile(atPath: appParent.path) {
-            let siblingDir = appParent.appendingPathComponent("Steam工坊壁纸", isDirectory: true)
-            if (try? fm.createDirectory(at: siblingDir, withIntermediateDirectories: true)) != nil,
-               fm.isWritableFile(atPath: siblingDir.path) {
-                return siblingDir
-            }
-        }
-
-        let moviesFallback = fm.homeDirectoryForCurrentUser
+        let moviesDir = fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Movies/Mac动态壁纸引擎-工坊壁纸", isDirectory: true)
-        try? fm.createDirectory(at: moviesFallback, withIntermediateDirectories: true)
-        return moviesFallback
+        try? fm.createDirectory(at: moviesDir, withIntermediateDirectories: true)
+        return moviesDir
+    }
+
+    func legacySearchDirectories() -> [URL] {
+        let fm = FileManager.default
+        var candidates: [URL] = [resolvedDownloadsDirectory()]
+        let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        if !appParent.path.contains("/AppTranslocation/") {
+            candidates.append(appParent.appendingPathComponent("Steam工坊壁纸", isDirectory: true))
+        }
+        candidates.append(URL(fileURLWithPath: "/Applications/Steam工坊壁纸", isDirectory: true))
+        candidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/Steam工坊壁纸", isDirectory: true))
+        candidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent("Movies/Mac动态壁纸引擎-工坊壁纸", isDirectory: true))
+        var seen = Set<String>()
+        return candidates.filter { url in
+            let key = url.standardizedFileURL.path
+            return seen.insert(key).inserted
+        }
     }
 
     func openDownloadsDirectoryInFinder() {

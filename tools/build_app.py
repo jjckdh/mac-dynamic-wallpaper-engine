@@ -25,7 +25,7 @@ SAVER_EXEC = "MacDynamicWallpaperSaver"
 BUNDLE_TITLE = "Mac动态壁纸引擎"
 MIN_MACOS_VERSION = "12.0"
 TARGET_TRIPLE = f"{platform.machine()}-apple-macos{MIN_MACOS_VERSION}"
-DEFAULT_APP_VERSION = "3.0.2"
+DEFAULT_APP_VERSION = "3.0.3"
 
 
 def verify_min_macos_version(binary_path: Path, expected: str = MIN_MACOS_VERSION) -> None:

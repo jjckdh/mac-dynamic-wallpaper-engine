@@ -7,6 +7,7 @@ final class WallpaperCardView: NSView {
     private let availableDisplays: [DisplayDescriptor]
 
     private let thumbView = NSImageView()
+    private let missingBadgeLabel = NSTextField(labelWithString: "  源文件缺失  ")
     private let displayBadgeLabel = NSTextField(labelWithString: "")
     private let badgeLabel: NSTextField
     private let favButton = NSButton()
@@ -92,14 +93,35 @@ final class WallpaperCardView: NSView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        let isFileMissing: Bool = {
+            guard let path = item.videoPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+                return true
+            }
+            return !FileManager.default.isReadableFile(atPath: path)
+        }()
+
+        missingBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        missingBadgeLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        missingBadgeLabel.textColor = .white
+        missingBadgeLabel.wantsLayer = true
+        missingBadgeLabel.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.92).cgColor
+        missingBadgeLabel.layer?.cornerRadius = 5
+        missingBadgeLabel.isHidden = !isFileMissing
+
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
-        metaLabel.stringValue = "\(item.resolutionText) · \(item.formattedSize)"
+        if isFileMissing {
+            metaLabel.stringValue = "源文件缺失 · 点击重新下载或定位"
+            metaLabel.textColor = .systemOrange
+        } else {
+            metaLabel.stringValue = "\(item.resolutionText) · \(item.formattedSize)"
+            metaLabel.textColor = .secondaryLabelColor
+        }
         metaLabel.font = NSFont.systemFont(ofSize: 10.5)
-        metaLabel.textColor = .secondaryLabelColor
         metaLabel.lineBreakMode = .byTruncatingTail
         metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         addSubview(thumbView)
+        addSubview(missingBadgeLabel)
         addSubview(displayBadgeLabel)
         addSubview(badgeLabel)
         addSubview(favButton)
@@ -112,6 +134,10 @@ final class WallpaperCardView: NSView {
             thumbView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             thumbView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             thumbView.heightAnchor.constraint(equalToConstant: 100),
+
+            missingBadgeLabel.leadingAnchor.constraint(equalTo: thumbView.leadingAnchor, constant: 6),
+            missingBadgeLabel.topAnchor.constraint(equalTo: thumbView.topAnchor, constant: 6),
+            missingBadgeLabel.heightAnchor.constraint(equalToConstant: 18),
 
             displayBadgeLabel.trailingAnchor.constraint(equalTo: thumbView.trailingAnchor, constant: -6),
             displayBadgeLabel.bottomAnchor.constraint(equalTo: thumbView.bottomAnchor, constant: -6),

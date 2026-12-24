@@ -90,7 +90,7 @@ final class AppUpdateService: NSObject, URLSessionDownloadDelegate {
                 return trimmed
             }
         }
-        return "3.0.2"
+        return "3.0.3"
     }
 
     static func normalizedVersion(_ raw: String) -> String {

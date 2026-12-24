@@ -517,6 +517,34 @@ private enum SelfTestRunner {
         multiLibReloaded.setWallpaper(id: itemA.id, forDisplayKey: nil)
         try assertTrue(multiLibReloaded.settings.displayWallpaperIds.isEmpty, "应用到全部显示器应清空多屏独立覆盖记录")
 
+        // 3c. Missing video file auto-repair & re-import self-healing (no duplicateVideo trap)
+        let defaultSvc = SteamWorkshopService(baseDirectory: multiDir)
+        let defaultDlDir = defaultSvc.resolvedDownloadsDirectory()
+        try assertTrue(
+            defaultDlDir.path.hasSuffix("Movies/Mac动态壁纸引擎-工坊壁纸"),
+            "默认工坊下载目录应固定为 ~/Movies/Mac动态壁纸引擎-工坊壁纸: \(defaultDlDir.path)"
+        )
+        let backupDir = tmpRoot.appendingPathComponent("moved_backup", isDirectory: true)
+        try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        let itemAOldPath = itemA.videoPath!
+        let itemANewURL = backupDir.appendingPathComponent(URL(fileURLWithPath: itemAOldPath).lastPathComponent)
+        try FileManager.default.copyItem(atPath: itemAOldPath, toPath: itemANewURL.path)
+        try FileManager.default.removeItem(atPath: itemAOldPath)
+        try assertTrue(!multiLibReloaded.isVideoFileAvailable(multiLibReloaded.items.first(where: { $0.id == itemA.id })!), "删除原文件后应检测为不可用")
+        let repairedCount = multiLibReloaded.repairMissingVideoPaths(searchDirectories: [backupDir])
+        try assertTrue(repairedCount == 1, "应自动修复 1 条移动后的视频路径，实际: \(repairedCount)")
+        try assertTrue(
+            multiLibReloaded.items.first(where: { $0.id == itemA.id })?.videoPath == itemANewURL.path,
+            "自动修复后 videoPath 未指向新位置"
+        )
+        // Now delete the file completely and re-import same video -> should heal zombie entry instead of throwing duplicateVideo
+        try FileManager.default.removeItem(at: itemANewURL)
+        let healedItem = try multiLibReloaded.importVideo(from: vidAURL, customTitle: "主屏壁纸A", destinationDirectory: wsDownloadDir)
+        try assertTrue(
+            healedItem.id == itemA.id && multiLibReloaded.isVideoFileAvailable(healedItem),
+            "源文件丢失后重新导入相同 SHA-256 视频应原地自愈而非报重复"
+        )
+
         // 4. Validate native browse URL builder, age rating filters, web session cookies & HTML parser
         let browseURL = SteamWorkshopService.buildBrowsePageURL(searchText: "aurora", sort: .trend, category: .allVideo, ageFilter: .defaultFilter, page: 2)
         let browseStr = browseURL?.absoluteString ?? ""

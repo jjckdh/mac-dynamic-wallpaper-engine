@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import QuartzCore
+import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let resourceMonitor = ResourceMonitor()
@@ -45,6 +46,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for wid in migratedIDs {
             workshopService.cleanupCachedWorkshopFolder(itemID: wid)
         }
+        library.repairMissingVideoPaths(
+            searchDirectories: workshopService.legacySearchDirectories() + [library.mediaDirectory],
+            localSteamWorkshopDir: workshopService.defaultLocalWorkshopDirectory()
+        )
 
         autoScannedLocalWorkshopFolders = Set(library.items.compactMap { $0.workshopItemID })
 
@@ -316,7 +321,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controlWindow?.workshopPanel.onDownloadWorkshopItems = { [weak self] items in
             guard let self, let first = items.first else { return }
-            if let existing = self.library.findWallpaper(workshopItemID: first.id, title: first.title) {
+            if let existing = self.library.findWallpaper(workshopItemID: first.id, title: first.title),
+               self.library.isVideoFileAvailable(existing) {
                 self.activateWallpaper(existing)
                 self.controlWindow?.workshopPanel.setStatus("已切换到已下载壁纸：\(existing.title)", busy: false)
                 return
@@ -535,7 +541,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             previewCtrl = created
         }
 
-        let localMatch = library.findWallpaper(workshopItemID: item.id, title: item.title)
+        let matched = library.findWallpaper(workshopItemID: item.id, title: item.title)
+        let localMatch = matched.flatMap { library.isVideoFileAvailable($0) ? $0 : nil }
         let generation = previewCtrl.present(item: item, localWallpaper: localMatch)
 
         if localMatch == nil && !item.previewImageURL.isEmpty {
@@ -562,7 +569,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func activateWallpaper(_ item: WallpaperItem, targetDisplayKey: String? = nil) {
-        library.setWallpaper(id: item.id, forDisplayKey: targetDisplayKey)
+        var resolved = item
+        if !library.isVideoFileAvailable(resolved) {
+            library.repairMissingVideoPaths(
+                searchDirectories: workshopService.legacySearchDirectories() + [library.mediaDirectory],
+                localSteamWorkshopDir: workshopService.defaultLocalWorkshopDirectory()
+            )
+            if let refreshed = library.items.first(where: { $0.id == item.id }),
+               library.isVideoFileAvailable(refreshed) {
+                resolved = refreshed
+            } else {
+                reloadGalleryPanel()
+                refreshWorkshopDownloadedState()
+                presentMissingWallpaperAlert(for: resolved, targetDisplayKey: targetDisplayKey)
+                return
+            }
+        }
+
+        library.setWallpaper(id: resolved.id, forDisplayKey: targetDisplayKey)
         windowManager.applyWallpapers(
             defaultWallpaper: library.activeWallpaper(),
             perDisplay: library.perDisplayWallpapers()
@@ -576,6 +600,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             syncCurrentWallpaperToLockScreen(showAlert: false)
         }
         refreshTelemetry()
+    }
+
+    private func presentMissingWallpaperAlert(for item: WallpaperItem, targetDisplayKey: String?) {
+        let missingPath = item.videoPath ?? "（路径为空）"
+        let alert = NSAlert()
+        alert.messageText = "找不到壁纸视频源文件"
+        alert.informativeText = """
+        「\(item.title)」对应的视频文件已移动、被删除或当前无读取权限：
+        \(missingPath)
+
+        旧版软件默认将工坊壁纸保存在应用包同级目录，移动或更新应用后可能丢失路径。新版已改为永久保存至「~/Movies/Mac动态壁纸引擎-工坊壁纸」。
+        """
+        alert.alertStyle = .warning
+
+        let hasWorkshopID = !(item.workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if hasWorkshopID {
+            alert.addButton(withTitle: "重新从创意工坊下载")
+        }
+        alert.addButton(withTitle: "手动定位视频文件...")
+        alert.addButton(withTitle: "删除失效卡片")
+        alert.addButton(withTitle: "取消")
+
+        let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard let self else { return }
+            if hasWorkshopID {
+                switch resp {
+                case .alertFirstButtonReturn:
+                    if let wid = item.workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines), !wid.isEmpty {
+                        self.controlWindow?.selectTab(.workshop)
+                        if let session = self.workshopService.unifiedSession, session.isValid {
+                            self.startWorkshopDownload(itemIDs: [wid], downloadingItemID: wid, username: session.accountName, password: nil, guardCode: nil)
+                        } else {
+                            let savedUser = self.workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if savedUser.isEmpty || !self.workshopService.hasCachedSteamCredentials() {
+                                self.openSteamQRLoginWindow(pendingItemIDs: [wid])
+                            } else {
+                                self.startWorkshopDownload(itemIDs: [wid], downloadingItemID: wid, username: savedUser, password: nil, guardCode: nil)
+                            }
+                        }
+                    }
+                case .alertSecondButtonReturn:
+                    self.relinkMissingWallpaperViaOpenPanel(item: item, targetDisplayKey: targetDisplayKey)
+                case .alertThirdButtonReturn:
+                    self.deleteMissingWallpaperCard(item)
+                default:
+                    break
+                }
+            } else {
+                switch resp {
+                case .alertFirstButtonReturn:
+                    self.relinkMissingWallpaperViaOpenPanel(item: item, targetDisplayKey: targetDisplayKey)
+                case .alertSecondButtonReturn:
+                    self.deleteMissingWallpaperCard(item)
+                default:
+                    break
+                }
+            }
+        }
+
+        if let win = controlWindow?.window, win.isVisible {
+            alert.beginSheetModal(for: win, completionHandler: handleChoice)
+        } else {
+            handleChoice(alert.runModal())
+        }
+    }
+
+    private func relinkMissingWallpaperViaOpenPanel(item: WallpaperItem, targetDisplayKey: String?) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, UTType(filenameExtension: "m4v") ?? .movie]
+        panel.prompt = "关联该视频文件"
+        if panel.runModal() == .OK, let pickedURL = panel.url,
+           let updated = library.relinkVideoFile(id: item.id, to: pickedURL) {
+            refreshWorkshopDownloadedState()
+            activateWallpaper(updated, targetDisplayKey: targetDisplayKey)
+        }
+    }
+
+    private func deleteMissingWallpaperCard(_ item: WallpaperItem) {
+        if library.removeWallpaper(id: item.id) {
+            windowManager.applyWallpapers(
+                defaultWallpaper: library.activeWallpaper(),
+                perDisplay: library.perDisplayWallpapers()
+            )
+            reloadGalleryPanel()
+            controlWindow?.playbackPanel.updateValues(settings: library.settings)
+            refreshWorkshopDownloadedState()
+            refreshTelemetry()
+        }
     }
 
     private func syncActiveWallpaperToSystemSaver() {
@@ -1009,8 +1124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentWorkshopCatalog: [WorkshopCatalogItem] = []
 
     private func refreshWorkshopDownloadedState(emptyMessage: String? = nil) {
-        let ids = Set(library.items.compactMap { $0.workshopItemID })
-        let titles = Set(library.items.map { $0.title })
+        let availableItems = library.items.filter { library.isVideoFileAvailable($0) }
+        let ids = Set(availableItems.compactMap { $0.workshopItemID })
+        let titles = Set(availableItems.map { $0.title })
         controlWindow?.workshopPanel.updateCatalog(
             currentWorkshopCatalog,
             downloadedIDs: ids,

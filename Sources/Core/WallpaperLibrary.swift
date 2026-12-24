@@ -233,6 +233,124 @@ final class WallpaperLibrary {
         return true
     }
 
+    func isVideoFileAvailable(_ item: WallpaperItem) -> Bool {
+        guard let path = item.videoPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else {
+            return false
+        }
+        return FileManager.default.isReadableFile(atPath: path)
+    }
+
+    @discardableResult
+    func relinkVideoFile(id: String, to newURL: URL) -> WallpaperItem? {
+        let fm = FileManager.default
+        guard fm.isReadableFile(atPath: newURL.path),
+              let idx = items.firstIndex(where: { $0.id == id }) else {
+            return nil
+        }
+        let attrs = try? fm.attributesOfItem(atPath: newURL.path)
+        let sizeBytes = (attrs?[.size] as? UInt64) ?? items[idx].fileSizeBytes
+        items[idx].videoPath = newURL.path
+        items[idx].fileSizeBytes = sizeBytes
+        saveCatalog()
+        return items[idx]
+    }
+
+    @discardableResult
+    func repairMissingVideoPaths(searchDirectories: [URL], localSteamWorkshopDir: URL? = nil) -> Int {
+        let fm = FileManager.default
+        let videoExts = Set(["mp4", "mov", "m4v"])
+        var repairedCount = 0
+
+        for idx in items.indices {
+            if isVideoFileAvailable(items[idx]) {
+                continue
+            }
+
+            let oldPath = items[idx].videoPath ?? ""
+            let oldFileName = oldPath.isEmpty ? "" : URL(fileURLWithPath: oldPath).lastPathComponent
+            let wid = items[idx].workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var foundURL: URL?
+
+            for dir in searchDirectories {
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+                    continue
+                }
+                if !oldFileName.isEmpty {
+                    let exact = dir.appendingPathComponent(oldFileName)
+                    if fm.isReadableFile(atPath: exact.path) {
+                        foundURL = exact
+                        break
+                    }
+                }
+                if !wid.isEmpty,
+                   let children = try? fm.contentsOfDirectory(
+                       at: dir,
+                       includingPropertiesForKeys: [.isRegularFileKey],
+                       options: [.skipsHiddenFiles]
+                   ) {
+                    if let match = children.first(where: { child in
+                        let ext = child.pathExtension.lowercased()
+                        guard videoExts.contains(ext), fm.isReadableFile(atPath: child.path) else {
+                            return false
+                        }
+                        let stem = child.deletingPathExtension().lastPathComponent
+                        return stem.hasSuffix("_\(wid)") || stem.contains("_\(wid)_")
+                    }) {
+                        foundURL = match
+                        break
+                    }
+                }
+            }
+
+            if foundURL == nil, !wid.isEmpty, let steamDir = localSteamWorkshopDir, let targetDir = searchDirectories.first {
+                let pkgDir = steamDir.appendingPathComponent(wid, isDirectory: true)
+                let manifestURL = pkgDir.appendingPathComponent("project.json")
+                if let mData = try? Data(contentsOf: manifestURL),
+                   let manifest = try? JSONSerialization.jsonObject(with: mData) as? [String: Any],
+                   let relFile = (manifest["file"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !relFile.isEmpty {
+                    let ext = URL(fileURLWithPath: relFile).pathExtension.lowercased()
+                    let resolvedPkg = pkgDir.standardizedFileURL.resolvingSymlinksInPath()
+                    let srcVideo = pkgDir.appendingPathComponent(relFile).standardizedFileURL.resolvingSymlinksInPath()
+                    let prefix = resolvedPkg.path.hasSuffix("/") ? resolvedPkg.path : (resolvedPkg.path + "/")
+                    if videoExts.contains(ext), srcVideo.path.hasPrefix(prefix), fm.isReadableFile(atPath: srcVideo.path) {
+                        try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                        let dstURL = buildUniqueTargetURL(
+                            in: targetDir,
+                            title: items[idx].title,
+                            workshopItemID: wid,
+                            ext: ext,
+                            hashPrefix: String(items[idx].sha256.prefix(6)),
+                            fallbackStem: "workshop"
+                        )
+                        if !fm.fileExists(atPath: dstURL.path) {
+                            try? fm.copyItem(at: srcVideo, to: dstURL)
+                        }
+                        if fm.isReadableFile(atPath: dstURL.path) {
+                            foundURL = dstURL
+                        }
+                    }
+                }
+            }
+
+            if let foundURL {
+                let attrs = try? fm.attributesOfItem(atPath: foundURL.path)
+                items[idx].videoPath = foundURL.path
+                if let sz = attrs?[.size] as? UInt64, sz > 0 {
+                    items[idx].fileSizeBytes = sz
+                }
+                repairedCount += 1
+            }
+        }
+
+        if repairedCount > 0 {
+            saveCatalog()
+        }
+        return repairedCount
+    }
+
     func findWallpaper(workshopItemID: String?, title: String) -> WallpaperItem? {
         if let wid = workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines), !wid.isEmpty,
            let match = items.first(where: { $0.workshopItemID == wid }) {
@@ -292,21 +410,58 @@ final class WallpaperLibrary {
         }
 
         let hash = try CryptoHash.sha256File(url: sourceURL)
+        let title = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanWID = workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines)
+
         if let dupIdx = items.firstIndex(where: { $0.sha256 == hash }) {
-            if let wid = workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines), !wid.isEmpty,
-               items[dupIdx].workshopItemID != wid {
-                items[dupIdx].workshopItemID = wid
-                saveCatalog()
+            if isVideoFileAvailable(items[dupIdx]) {
+                if let wid = cleanWID, !wid.isEmpty, items[dupIdx].workshopItemID != wid {
+                    items[dupIdx].workshopItemID = wid
+                    saveCatalog()
+                }
+                throw WallpaperLibraryError.duplicateVideo(items[dupIdx].title)
             }
-            throw WallpaperLibraryError.duplicateVideo(items[dupIdx].title)
+
+            // Repair zombie entry whose backing file was moved or deleted
+            let repairTitle = (title?.isEmpty == false) ? title! : items[dupIdx].title
+            let effectiveWID = (cleanWID?.isEmpty == false) ? cleanWID : items[dupIdx].workshopItemID
+            let dstURL: URL
+            if let customDir = destinationDirectory {
+                try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+                dstURL = buildUniqueTargetURL(
+                    in: customDir,
+                    title: repairTitle,
+                    workshopItemID: effectiveWID,
+                    ext: ext,
+                    hashPrefix: String(hash.prefix(6)),
+                    fallbackStem: "workshop"
+                )
+            } else {
+                dstURL = mediaDirectory.appendingPathComponent("\(items[dupIdx].id).\(ext)")
+            }
+            if !FileManager.default.fileExists(atPath: dstURL.path) {
+                try FileManager.default.copyItem(at: sourceURL, to: dstURL)
+            }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: dstURL.path)
+            items[dupIdx].videoPath = dstURL.path
+            items[dupIdx].fileSizeBytes = (attrs?[.size] as? UInt64) ?? items[dupIdx].fileSizeBytes
+            if let wid = effectiveWID, !wid.isEmpty {
+                items[dupIdx].workshopItemID = wid
+            }
+            if items[dupIdx].thumbnailPath.isEmpty || !FileManager.default.fileExists(atPath: items[dupIdx].thumbnailPath) {
+                let meta = extractVideoMetadataAndThumbnail(videoURL: dstURL, thumbID: items[dupIdx].id)
+                items[dupIdx].thumbnailPath = meta.thumbnailPath
+                items[dupIdx].durationSeconds = meta.durationSeconds
+                items[dupIdx].resolutionText = meta.resolutionText
+            }
+            saveCatalog()
+            return items[dupIdx]
         }
 
         let id = "vid-\(String(hash.prefix(12)))"
-        let title = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTitle = (title?.isEmpty == false)
             ? title!
             : sourceURL.deletingPathExtension().lastPathComponent
-        let cleanWID = workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let dstURL: URL
         if let customDir = destinationDirectory {
