@@ -93,28 +93,38 @@ final class WallpaperCardView: NSView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let isFileMissing: Bool = {
-            guard let path = item.videoPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
-                return true
-            }
-            return !FileManager.default.isReadableFile(atPath: path)
-        }()
+        let accessStatus = WallpaperLibrary.videoAccessStatus(for: item)
 
         missingBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
         missingBadgeLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
         missingBadgeLabel.textColor = .white
         missingBadgeLabel.wantsLayer = true
-        missingBadgeLabel.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.92).cgColor
         missingBadgeLabel.layer?.cornerRadius = 5
-        missingBadgeLabel.isHidden = !isFileMissing
 
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
-        if isFileMissing {
-            metaLabel.stringValue = "源文件缺失 · 点击重新下载或定位"
-            metaLabel.textColor = .systemOrange
-        } else {
+        switch accessStatus {
+        case .available:
+            missingBadgeLabel.isHidden = true
             metaLabel.stringValue = "\(item.resolutionText) · \(item.formattedSize)"
             metaLabel.textColor = .secondaryLabelColor
+        case .iCloudPlaceholder:
+            missingBadgeLabel.stringValue = "  云端未下载  "
+            missingBadgeLabel.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.92).cgColor
+            missingBadgeLabel.isHidden = false
+            metaLabel.stringValue = "已被 iCloud 卸载 · 点击取回本地"
+            metaLabel.textColor = .systemBlue
+        case .permissionDenied:
+            missingBadgeLabel.stringValue = "  无读取权限  "
+            missingBadgeLabel.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.92).cgColor
+            missingBadgeLabel.isHidden = false
+            metaLabel.stringValue = "目录访问权限失效 · 点击重新授权"
+            metaLabel.textColor = .systemOrange
+        case .missing:
+            missingBadgeLabel.stringValue = "  源文件缺失  "
+            missingBadgeLabel.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.92).cgColor
+            missingBadgeLabel.isHidden = false
+            metaLabel.stringValue = "源文件缺失 · 点击重新下载或定位"
+            metaLabel.textColor = .systemOrange
         }
         metaLabel.font = NSFont.systemFont(ofSize: 10.5)
         metaLabel.lineBreakMode = .byTruncatingTail

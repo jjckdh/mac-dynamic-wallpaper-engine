@@ -35,6 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isWorkshopDownloadActive = false
     private var autoScannedLocalWorkshopFolders: Set<String> = []
     private var lastLocalWorkshopDirModDate: Date?
+    private var lastPlaybackErrorPath: String?
+    private var lastPlaybackErrorAt: Date = .distantPast
+    private var isShowingPlaybackErrorAlert = false
+    private var lastLoggedCustomDirIssue: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -186,6 +190,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         windowManager.onScreensChanged = { [weak self] _ in
             self?.refreshGalleryAndDesktopDisplays()
+        }
+        windowManager.onPlaybackError = { [weak self] path, detail in
+            self?.handleDesktopPlaybackError(videoPath: path, detail: detail)
         }
 
         controlWindow?.galleryPanel.onSelectWallpaperForDisplay = { [weak self] item, displayKey in
@@ -382,16 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.workshopService.openDownloadsDirectoryInFinder()
         }
         controlWindow?.workshopPanel.onChooseDownloadsFolder = { [weak self] url in
-            guard let self else { return }
-            self.workshopService.settings.customDownloadDirectory = url.path
-            self.workshopService.saveSettings()
-            let migratedIDs = self.library.migrateWorkshopVideos(to: url)
-            for wid in migratedIDs {
-                self.workshopService.cleanupCachedWorkshopFolder(itemID: wid)
-            }
-            self.refreshWorkshopEnvironmentUI()
-            self.controlWindow?.workshopPanel.setStatus("已设置工坊下载目录，新下载壁纸将保存至此目录。", busy: false)
-            self.controlWindow?.workshopPanel.appendLog("[配置] 工坊壁纸下载目录已更新：\(url.path)（迁移 \(migratedIDs.count) 项）")
+            self?.applyCustomDownloadsFolder(url)
         }
     }
 
@@ -568,20 +566,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         previewCtrl.setDetailTask(detailTask)
     }
 
+    private func applyCustomDownloadsFolder(_ url: URL) {
+        let previousDir = workshopService.resolvedDownloadsDirectory()
+        workshopService.settings.customDownloadDirectory = url.path
+        workshopService.saveSettings()
+        lastLoggedCustomDirIssue = nil
+        let migratedIDs = library.migrateWorkshopVideos(to: url, fromDirectories: [previousDir])
+        for wid in migratedIDs {
+            workshopService.cleanupCachedWorkshopFolder(itemID: wid)
+        }
+        library.repairMissingVideoPaths(
+            searchDirectories: workshopService.legacySearchDirectories() + [library.mediaDirectory],
+            localSteamWorkshopDir: workshopService.defaultLocalWorkshopDirectory()
+        )
+        windowManager.applyWallpapers(
+            defaultWallpaper: library.activeWallpaper(),
+            perDisplay: library.perDisplayWallpapers()
+        )
+        reloadGalleryPanel()
+        refreshWorkshopDownloadedState()
+        refreshWorkshopEnvironmentUI()
+        controlWindow?.workshopPanel.setStatus("已更新工坊下载目录（迁移 \(migratedIDs.count) 项已有壁纸）。", busy: false)
+        controlWindow?.workshopPanel.appendLog("[配置] 工坊壁纸下载目录已更新：\(url.path)（迁移 \(migratedIDs.count) 项）")
+    }
+
     private func activateWallpaper(_ item: WallpaperItem, targetDisplayKey: String? = nil) {
         var resolved = item
-        if !library.isVideoFileAvailable(resolved) {
-            library.repairMissingVideoPaths(
-                searchDirectories: workshopService.legacySearchDirectories() + [library.mediaDirectory],
-                localSteamWorkshopDir: workshopService.defaultLocalWorkshopDirectory()
-            )
-            if let refreshed = library.items.first(where: { $0.id == item.id }),
-               library.isVideoFileAvailable(refreshed) {
+        var status = WallpaperLibrary.videoAccessStatus(for: resolved)
+        if status != .available {
+            if case .missing = status {
+                library.repairMissingVideoPaths(
+                    searchDirectories: workshopService.legacySearchDirectories() + [library.mediaDirectory],
+                    localSteamWorkshopDir: workshopService.defaultLocalWorkshopDirectory()
+                )
+            }
+            if let refreshed = library.items.first(where: { $0.id == item.id }) {
                 resolved = refreshed
-            } else {
+                status = WallpaperLibrary.videoAccessStatus(for: refreshed)
+            }
+            if status != .available {
                 reloadGalleryPanel()
                 refreshWorkshopDownloadedState()
-                presentMissingWallpaperAlert(for: resolved, targetDisplayKey: targetDisplayKey)
+                presentUnavailableWallpaperAlert(for: resolved, status: status, targetDisplayKey: targetDisplayKey)
                 return
             }
         }
@@ -600,6 +626,171 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             syncCurrentWallpaperToLockScreen(showAlert: false)
         }
         refreshTelemetry()
+    }
+
+    private func triggerWorkshopRedownload(for item: WallpaperItem) {
+        guard let wid = item.workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines), !wid.isEmpty else {
+            return
+        }
+        controlWindow?.selectTab(.workshop)
+        if let session = workshopService.unifiedSession, session.isValid {
+            startWorkshopDownload(itemIDs: [wid], downloadingItemID: wid, username: session.accountName, password: nil, guardCode: nil)
+        } else {
+            let savedUser = workshopService.settings.steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            if savedUser.isEmpty || !workshopService.hasCachedSteamCredentials() {
+                openSteamQRLoginWindow(pendingItemIDs: [wid])
+            } else {
+                startWorkshopDownload(itemIDs: [wid], downloadingItemID: wid, username: savedUser, password: nil, guardCode: nil)
+            }
+        }
+    }
+
+    private func presentUnavailableWallpaperAlert(for item: WallpaperItem, status: VideoAccessStatus, targetDisplayKey: String?) {
+        switch status {
+        case .available:
+            return
+        case .iCloudPlaceholder(let stubURL):
+            let started = WallpaperLibrary.triggerICloudDownload(at: stubURL)
+            let alert = NSAlert()
+            alert.messageText = "视频文件已被 iCloud 卸载到云端"
+            alert.informativeText = """
+            「\(item.title)」对应的视频已被 macOS「优化 Mac 储存空间」移至 iCloud 云端，本地仅保留占位文件：
+            \(stubURL.path)
+
+            \(started ? "已自动向系统发起 iCloud 下载请求，请等待下载完成后点击「立即重试播放」。" : "请先在访达中点击该文件旁的云朵图标将其下载回本地。")
+            建议不要将动态壁纸保存至 iCloud 同步目录（桌面/文稿/iCloud 云盘），以免再次被自动卸载。
+            """
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "立即重试播放")
+            alert.addButton(withTitle: "手动定位本地文件...")
+            alert.addButton(withTitle: "删除失效卡片")
+            alert.addButton(withTitle: "关闭")
+            let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                guard let self else { return }
+                switch resp {
+                case .alertFirstButtonReturn:
+                    self.activateWallpaper(item, targetDisplayKey: targetDisplayKey)
+                case .alertSecondButtonReturn:
+                    self.relinkMissingWallpaperViaOpenPanel(item: item, targetDisplayKey: targetDisplayKey)
+                case .alertThirdButtonReturn:
+                    self.deleteMissingWallpaperCard(item)
+                default:
+                    break
+                }
+            }
+            if let win = controlWindow?.window, win.isVisible {
+                alert.beginSheetModal(for: win, completionHandler: handleChoice)
+            } else {
+                handleChoice(alert.runModal())
+            }
+            return
+
+        case .permissionDenied(let deniedPath):
+            let hasWorkshopID = !(item.workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let alert = NSAlert()
+            alert.messageText = "无权读取壁纸视频文件"
+            alert.informativeText = """
+            macOS 隐私保护当前拒绝读取「\(item.title)」：
+            \(deniedPath)
+
+            常见原因：应用更新或系统重启后，桌面 / 文稿 / 下载 / 外接硬盘等受保护目录的授权被重置。请点击「重新授权该目录...」重新选择对应文件夹即可恢复。
+            """
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "重新授权该目录...")
+            alert.addButton(withTitle: "手动定位视频文件...")
+            if hasWorkshopID {
+                alert.addButton(withTitle: "重新从创意工坊下载")
+            }
+            alert.addButton(withTitle: "删除失效卡片")
+            alert.addButton(withTitle: "取消")
+            let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                guard let self else { return }
+                if resp == .alertFirstButtonReturn {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    panel.allowsMultipleSelection = false
+                    panel.directoryURL = URL(fileURLWithPath: deniedPath).deletingLastPathComponent()
+                    panel.prompt = "授权访问此目录"
+                    if panel.runModal() == .OK {
+                        self.reloadGalleryPanel()
+                        self.refreshWorkshopDownloadedState()
+                        self.activateWallpaper(item, targetDisplayKey: targetDisplayKey)
+                    }
+                } else if resp == .alertSecondButtonReturn {
+                    self.relinkMissingWallpaperViaOpenPanel(item: item, targetDisplayKey: targetDisplayKey)
+                } else if hasWorkshopID && resp == .alertThirdButtonReturn {
+                    self.triggerWorkshopRedownload(for: item)
+                } else if (!hasWorkshopID && resp == .alertThirdButtonReturn)
+                    || (hasWorkshopID && resp.rawValue == NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1) {
+                    self.deleteMissingWallpaperCard(item)
+                }
+            }
+            if let win = controlWindow?.window, win.isVisible {
+                alert.beginSheetModal(for: win, completionHandler: handleChoice)
+            } else {
+                handleChoice(alert.runModal())
+            }
+            return
+
+        case .missing:
+            presentMissingWallpaperAlert(for: item, targetDisplayKey: targetDisplayKey)
+        }
+    }
+
+    private func handleDesktopPlaybackError(videoPath: String, detail: String) {
+        let now = Date()
+        if isShowingPlaybackErrorAlert {
+            return
+        }
+        if lastPlaybackErrorPath == videoPath && now.timeIntervalSince(lastPlaybackErrorAt) < 3.0 {
+            return
+        }
+        lastPlaybackErrorPath = videoPath
+        lastPlaybackErrorAt = now
+        isShowingPlaybackErrorAlert = true
+
+        let matchedItem = library.items.first(where: { $0.videoPath == videoPath })
+        let hasWorkshopID = !(matchedItem?.workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let titleLine = matchedItem.map { "壁纸：「\($0.title)」\n" } ?? ""
+
+        let alert = NSAlert()
+        alert.messageText = "壁纸视频播放失败"
+        alert.informativeText = """
+        \(titleLine)文件路径：\(videoPath)
+        错误详情：\(detail)
+
+        可能是文件损坏、编码格式不受硬件解码支持、iCloud 占位文件或目录访问权限失效。
+        """
+        alert.alertStyle = .warning
+        if hasWorkshopID {
+            alert.addButton(withTitle: "重新从创意工坊下载")
+        }
+        if matchedItem != nil {
+            alert.addButton(withTitle: "手动定位视频文件...")
+        }
+        alert.addButton(withTitle: "关闭")
+
+        let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            guard let self else { return }
+            self.isShowingPlaybackErrorAlert = false
+            guard let item = matchedItem else { return }
+            if hasWorkshopID {
+                if resp == .alertFirstButtonReturn {
+                    self.triggerWorkshopRedownload(for: item)
+                } else if resp == .alertSecondButtonReturn {
+                    self.relinkMissingWallpaperViaOpenPanel(item: item, targetDisplayKey: nil)
+                }
+            } else if resp == .alertFirstButtonReturn {
+                self.relinkMissingWallpaperViaOpenPanel(item: item, targetDisplayKey: nil)
+            }
+        }
+
+        if let win = controlWindow?.window, win.isVisible {
+            alert.beginSheetModal(for: win, completionHandler: handleChoice)
+        } else {
+            handleChoice(alert.runModal())
+        }
     }
 
     private func presentMissingWallpaperAlert(for item: WallpaperItem, targetDisplayKey: String?) {
@@ -912,6 +1103,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         controlWindow?.workshopPanel.updateAgeFilter(workshopService.settings.ageFilter)
         controlWindow?.workshopPanel.updateDownloadDirectoryDisplay(workshopService.resolvedDownloadsDirectory())
+        if let issue = workshopService.customDownloadDirectoryIssue() {
+            if lastLoggedCustomDirIssue != issue {
+                lastLoggedCustomDirIssue = issue
+                controlWindow?.workshopPanel.appendLog("[警告] \(issue)")
+            }
+            if !isWorkshopDownloadActive {
+                controlWindow?.workshopPanel.setStatus("自定义保存目录不可用，请重新授权或更换目录。", busy: false)
+            }
+        } else {
+            lastLoggedCustomDirIssue = nil
+        }
     }
 
     private func promptQRLoginForMatureFilter() {
@@ -1190,7 +1392,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startWorkshopDownload(itemIDs: [String], downloadingItemID: String?, username: String, password: String?, guardCode: String?) {
+    private func startWorkshopDownload(
+        itemIDs: [String],
+        downloadingItemID: String?,
+        username: String,
+        password: String?,
+        guardCode: String?,
+        skipCustomDirCheck: Bool = false
+    ) {
+        if !skipCustomDirCheck, let issue = workshopService.customDownloadDirectoryIssue() {
+            let alert = NSAlert()
+            alert.messageText = "自定义壁纸保存目录当前不可用"
+            alert.informativeText = """
+            \(issue)
+
+            为避免新下载的壁纸与旧壁纸分散保存到不同目录，请先重新授权或更换目录，或恢复默认目录（~/Movies/Mac动态壁纸引擎-工坊壁纸）。
+            """
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "重新授权/选择目录...")
+            alert.addButton(withTitle: "恢复默认目录（~/Movies）并下载")
+            alert.addButton(withTitle: "取消")
+
+            let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                guard let self else { return }
+                switch resp {
+                case .alertFirstButtonReturn:
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    panel.canCreateDirectories = true
+                    panel.allowsMultipleSelection = false
+                    if let custom = self.workshopService.settings.customDownloadDirectory, !custom.isEmpty {
+                        let parent = URL(fileURLWithPath: custom).deletingLastPathComponent()
+                        if FileManager.default.fileExists(atPath: parent.path) {
+                            panel.directoryURL = parent
+                        }
+                    }
+                    panel.prompt = "选择并授权此目录"
+                    if panel.runModal() == .OK, let picked = panel.url {
+                        self.applyCustomDownloadsFolder(picked)
+                        self.startWorkshopDownload(
+                            itemIDs: itemIDs,
+                            downloadingItemID: downloadingItemID,
+                            username: username,
+                            password: password,
+                            guardCode: guardCode,
+                            skipCustomDirCheck: true
+                        )
+                    }
+                case .alertSecondButtonReturn:
+                    let previousDir = self.workshopService.resolvedDownloadsDirectory()
+                    self.workshopService.settings.customDownloadDirectory = nil
+                    self.workshopService.saveSettings()
+                    let defaultDir = self.workshopService.resolvedDownloadsDirectory()
+                    let migratedIDs = self.library.migrateWorkshopVideos(to: defaultDir, fromDirectories: [previousDir])
+                    for wid in migratedIDs {
+                        self.workshopService.cleanupCachedWorkshopFolder(itemID: wid)
+                    }
+                    self.refreshWorkshopEnvironmentUI()
+                    self.startWorkshopDownload(
+                        itemIDs: itemIDs,
+                        downloadingItemID: downloadingItemID,
+                        username: username,
+                        password: password,
+                        guardCode: guardCode,
+                        skipCustomDirCheck: true
+                    )
+                default:
+                    break
+                }
+            }
+            if let win = controlWindow?.window, win.isVisible {
+                alert.beginSheetModal(for: win, completionHandler: handleChoice)
+            } else {
+                handleChoice(alert.runModal())
+            }
+            return
+        }
+
         let activeDownloadID = downloadingItemID ?? itemIDs.first
         isWorkshopDownloadActive = true
         controlWindow?.workshopPanel.setStatus("正在下载工坊物品（\(itemIDs.joined(separator: ", "))）...", busy: true, downloadingItemID: activeDownloadID)

@@ -5,10 +5,15 @@ import Foundation
 final class VideoWallpaperView: NSView {
     private var queuePlayer: AVQueuePlayer?
     private var looper: AVPlayerLooper?
+    private var looperStatusObservation: NSKeyValueObservation?
+    private var itemStatusObservation: NSKeyValueObservation?
+    private var didReportCurrentError = false
     private var currentVideoPath: String?
     private var isPaused = false
     private var playbackConfig: PlaybackConfig = .defaultConfig
     private var bufferSeconds: Double = 1.0
+
+    var onPlaybackError: ((String, String) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -58,6 +63,17 @@ final class VideoWallpaperView: NSView {
         let loop = AVPlayerLooper(player: player, templateItem: item)
         self.queuePlayer = player
         self.looper = loop
+        self.didReportCurrentError = false
+        self.itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            if observedItem.status == .failed {
+                self?.reportErrorIfNeeded(path: path, error: observedItem.error)
+            }
+        }
+        self.looperStatusObservation = loop.observe(\.status, options: [.initial, .new]) { [weak self] observedLooper, _ in
+            if observedLooper.status == .failed {
+                self?.reportErrorIfNeeded(path: path, error: observedLooper.error)
+            }
+        }
 
         if let pLayer = layer as? AVPlayerLayer {
             pLayer.player = player
@@ -103,7 +119,25 @@ final class VideoWallpaperView: NSView {
         }
     }
 
+    private func reportErrorIfNeeded(path: String, error: Error?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.currentVideoPath == path,
+                  !self.didReportCurrentError else {
+                return
+            }
+            self.didReportCurrentError = true
+            let detail = error?.localizedDescription ?? "AVFoundation 无法打开或解码该视频文件"
+            self.onPlaybackError?(path, detail)
+        }
+    }
+
     func teardown() {
+        looperStatusObservation?.invalidate()
+        looperStatusObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        didReportCurrentError = false
         looper?.disableLooping()
         looper = nil
         if let player = queuePlayer {

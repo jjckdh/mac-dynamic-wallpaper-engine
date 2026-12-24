@@ -30,6 +30,7 @@ final class DesktopWindowManager {
     private var isPaused: Bool = false
 
     var onScreensChanged: (([DisplayDescriptor]) -> Void)?
+    var onPlaybackError: ((String, String) -> Void)?
 
     init(
         initialWallpaper: WallpaperItem?,
@@ -325,6 +326,9 @@ final class DesktopWindowManager {
         let bounds = host.container.bounds
         let vv = VideoWallpaperView(frame: bounds)
         vv.autoresizingMask = [.width, .height]
+        vv.onPlaybackError = { [weak self] path, detail in
+            self?.onPlaybackError?(path, detail)
+        }
         let target = resolvedWallpaper(for: host.displayKey)
         if let path = target?.videoPath, FileManager.default.fileExists(atPath: path) {
             vv.loadVideo(

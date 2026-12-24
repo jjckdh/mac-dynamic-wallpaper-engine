@@ -545,6 +545,92 @@ private enum SelfTestRunner {
             "源文件丢失后重新导入相同 SHA-256 视频应原地自愈而非报重复"
         )
 
+        // 3d. Custom dir-to-dir migration, iCloud placeholder detection, custom dir issue check & VideoWallpaperView error callback
+        let dirA = tmpRoot.appendingPathComponent("custom_dir_A", isDirectory: true)
+        let dirB = tmpRoot.appendingPathComponent("custom_dir_B", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        let migrateSrcURL = tmpRoot.appendingPathComponent("dir_a_ws.mp4")
+        try Self.generateTestAuroraLoop(to: migrateSrcURL, durationSeconds: 1.2, fps: 24)
+        let wsInDirA = try multiLibReloaded.importVideo(
+            from: migrateSrcURL,
+            customTitle: "旧目录工坊壁纸",
+            workshopItemID: "99887766",
+            destinationDirectory: dirA
+        )
+        let localOnlySrcURL = tmpRoot.appendingPathComponent("local_stay.mp4")
+        try Self.generateTestAuroraLoop(to: localOnlySrcURL, durationSeconds: 1.1, fps: 24)
+        let localStayItem = try multiLibReloaded.importVideo(from: localOnlySrcURL, customTitle: "本地留守视频")
+        let movedIDs = multiLibReloaded.migrateWorkshopVideos(to: dirB, fromDirectories: [dirA])
+        try assertTrue(movedIDs.contains("99887766"), "旧自定义目录到新目录迁移应返回工坊 ID，实际: \(movedIDs)")
+        let wsInDirAReloaded = multiLibReloaded.items.first(where: { $0.id == wsInDirA.id })
+        let localStayReloaded = multiLibReloaded.items.first(where: { $0.id == localStayItem.id })
+        try assertTrue(
+            (wsInDirAReloaded?.videoPath ?? "").hasPrefix(dirB.path)
+                && !FileManager.default.fileExists(atPath: wsInDirA.videoPath ?? "")
+                && (localStayReloaded?.videoPath ?? "").hasPrefix(multiLibReloaded.mediaDirectory.path),
+            "目录迁移应仅搬移旧下载目录视频而不影响 media/ 里的普通本地视频"
+        )
+
+        let cloudTargetURL = tmpRoot.appendingPathComponent("test_cloud.mp4")
+        let cloudStubURL = tmpRoot.appendingPathComponent(".test_cloud.mp4.icloud")
+        try Data("stub".utf8).write(to: cloudStubURL, options: .atomic)
+        let mockCloudItem = WallpaperItem(
+            id: "cloud-test",
+            title: "云端测试",
+            subtitle: "",
+            kind: .video,
+            videoPath: cloudTargetURL.path,
+            sha256: "cloudhash",
+            thumbnailPath: "",
+            durationSeconds: 1,
+            resolutionText: "1920 × 1080",
+            fileSizeBytes: 100,
+            isFavorite: false,
+            createdAt: Date().timeIntervalSince1970
+        )
+        try assertTrue(
+            WallpaperLibrary.iCloudPlaceholderURL(forVideoPath: cloudTargetURL.path)?.path == cloudStubURL.path
+                && WallpaperLibrary.videoAccessStatus(for: mockCloudItem) == .iCloudPlaceholder(cloudStubURL),
+            "应准确识别 .icloud 占位文件状态"
+        )
+        try FileManager.default.removeItem(at: cloudStubURL)
+        try assertTrue(
+            WallpaperLibrary.videoAccessStatus(for: mockCloudItem) == .missing(cloudTargetURL.path),
+            "移除 .icloud 占位后应识别为 missing"
+        )
+
+        defaultSvc.settings.customDownloadDirectory = "/Volumes/__mdwe_nonexistent_disk__/wallpapers"
+        try assertTrue(
+            defaultSvc.customDownloadDirectoryIssue() != nil,
+            "未挂载外接硬盘的自定义下载目录应被识别为不可用"
+        )
+        defaultSvc.settings.customDownloadDirectory = dirB.path
+        try assertTrue(
+            defaultSvc.customDownloadDirectoryIssue() == nil,
+            "可读写的新目录不应报目录不可用"
+        )
+
+        let corruptURL = tmpRoot.appendingPathComponent("corrupt.mp4")
+        try Data("not-a-valid-mp4-stream".utf8).write(to: corruptURL, options: .atomic)
+        var capturedPlaybackErrorPath: String?
+        var capturedPlaybackErrorMsg: String?
+        let errorVideoView = VideoWallpaperView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+        errorVideoView.onPlaybackError = { path, detail in
+            capturedPlaybackErrorPath = path
+            capturedPlaybackErrorMsg = detail
+        }
+        errorVideoView.loadVideo(path: corruptURL.path, bufferSeconds: 1.0, playback: .defaultConfig, paused: false)
+        let errorDeadline = Date().addingTimeInterval(3.0)
+        while capturedPlaybackErrorPath == nil && Date() < errorDeadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        errorVideoView.teardown()
+        try assertTrue(
+            capturedPlaybackErrorPath == corruptURL.path && !(capturedPlaybackErrorMsg ?? "").isEmpty,
+            "损坏或无法解码的视频应触发 onPlaybackError 回调（实际 path=\(capturedPlaybackErrorPath ?? "nil"), msg=\(capturedPlaybackErrorMsg ?? "nil")）"
+        )
+
         // 4. Validate native browse URL builder, age rating filters, web session cookies & HTML parser
         let browseURL = SteamWorkshopService.buildBrowsePageURL(searchText: "aurora", sort: .trend, category: .allVideo, ageFilter: .defaultFilter, page: 2)
         let browseStr = browseURL?.absoluteString ?? ""

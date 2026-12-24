@@ -112,9 +112,58 @@ final class SteamWorkshopService {
         return moviesDir
     }
 
+    func customDownloadDirectoryIssue() -> String? {
+        if injectedDownloadsDirectory != nil {
+            return nil
+        }
+        guard let custom = settings.customDownloadDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !custom.isEmpty else {
+            return nil
+        }
+        let fm = FileManager.default
+        let customURL = URL(fileURLWithPath: custom, isDirectory: true)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: customURL.path, isDirectory: &isDir) {
+            if !isDir.boolValue {
+                return "自定义壁纸保存路径不是文件夹：\(custom)"
+            }
+            if fm.isWritableFile(atPath: customURL.path) && fm.isReadableFile(atPath: customURL.path) {
+                return nil
+            }
+            if Darwin.access(customURL.path, R_OK | W_OK) != 0 && (errno == EACCES || errno == EPERM) {
+                return "当前无权读写自定义壁纸保存目录（可能因系统更新或隐私权限变更导致）：\(custom)"
+            }
+            return "自定义壁纸保存目录当前不可读写：\(custom)"
+        }
+
+        if customURL.path.hasPrefix("/Volumes/") {
+            let comps = customURL.pathComponents
+            if comps.count >= 3 {
+                let volumeRoot = "/\(comps[1])/\(comps[2])"
+                if !fm.fileExists(atPath: volumeRoot) {
+                    return "自定义壁纸保存目录所在的外接硬盘未挂载：\(custom)"
+                }
+            }
+        }
+
+        let parentPath = customURL.deletingLastPathComponent().path
+        if !parentPath.isEmpty && Darwin.access(parentPath, W_OK | X_OK) != 0 && (errno == EACCES || errno == EPERM) {
+            return "无权访问自定义壁纸保存目录（需要重新授权）：\(custom)"
+        }
+        if (try? fm.createDirectory(at: customURL, withIntermediateDirectories: true)) != nil,
+           fm.isWritableFile(atPath: customURL.path) {
+            return nil
+        }
+        return "自定义壁纸保存目录不存在或无法创建：\(custom)"
+    }
+
     func legacySearchDirectories() -> [URL] {
         let fm = FileManager.default
         var candidates: [URL] = [resolvedDownloadsDirectory()]
+        if let custom = settings.customDownloadDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !custom.isEmpty {
+            candidates.append(URL(fileURLWithPath: custom, isDirectory: true))
+        }
         let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
         if !appParent.path.contains("/AppTranslocation/") {
             candidates.append(appParent.appendingPathComponent("Steam工坊壁纸", isDirectory: true))

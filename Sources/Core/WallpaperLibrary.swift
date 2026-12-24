@@ -1,6 +1,14 @@
 import AVFoundation
 import AppKit
+import Darwin
 import Foundation
+
+enum VideoAccessStatus: Equatable {
+    case available
+    case iCloudPlaceholder(URL)
+    case permissionDenied(String)
+    case missing(String)
+}
 
 enum WallpaperLibraryError: LocalizedError {
     case unsupportedFormat(String)
@@ -233,12 +241,52 @@ final class WallpaperLibrary {
         return true
     }
 
-    func isVideoFileAvailable(_ item: WallpaperItem) -> Bool {
-        guard let path = item.videoPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !path.isEmpty else {
+    static func iCloudPlaceholderURL(forVideoPath path: String) -> URL? {
+        let url = URL(fileURLWithPath: path)
+        let placeholder = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).icloud")
+        return FileManager.default.fileExists(atPath: placeholder.path) ? placeholder : nil
+    }
+
+    static func triggerICloudDownload(at url: URL) -> Bool {
+        do {
+            try FileManager.default.startDownloadingUbiquitousItem(at: url)
+            return true
+        } catch {
             return false
         }
-        return FileManager.default.isReadableFile(atPath: path)
+    }
+
+    static func videoAccessStatus(for item: WallpaperItem) -> VideoAccessStatus {
+        guard let path = item.videoPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else {
+            return .missing("")
+        }
+        let fm = FileManager.default
+        let fileURL = URL(fileURLWithPath: path)
+        if fm.isReadableFile(atPath: path) {
+            if let values = try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+               values.ubiquitousItemDownloadingStatus == .notDownloaded {
+                return .iCloudPlaceholder(fileURL)
+            }
+            return .available
+        }
+
+        if Darwin.access(path, R_OK) != 0 && (errno == EACCES || errno == EPERM) {
+            return .permissionDenied(path)
+        }
+        let parentPath = fileURL.deletingLastPathComponent().path
+        if !parentPath.isEmpty && Darwin.access(parentPath, R_OK | X_OK) != 0 && (errno == EACCES || errno == EPERM) {
+            return .permissionDenied(path)
+        }
+        if let stub = iCloudPlaceholderURL(forVideoPath: path) {
+            return .iCloudPlaceholder(stub)
+        }
+        return .missing(path)
+    }
+
+    func isVideoFileAvailable(_ item: WallpaperItem) -> Bool {
+        Self.videoAccessStatus(for: item) == .available
     }
 
     @discardableResult
@@ -507,7 +555,7 @@ final class WallpaperLibrary {
     }
 
     @discardableResult
-    func migrateWorkshopVideos(to targetDir: URL) -> [String] {
+    func migrateWorkshopVideos(to targetDir: URL, fromDirectories extraSourceDirs: [URL] = []) -> [String] {
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
@@ -518,22 +566,40 @@ final class WallpaperLibrary {
             return []
         }
 
-        let mediaPrefix = mediaDirectory.standardizedFileURL.path.hasSuffix("/")
-            ? mediaDirectory.standardizedFileURL.path
-            : (mediaDirectory.standardizedFileURL.path + "/")
+        func normalizedPrefix(_ url: URL) -> String {
+            let p = url.standardizedFileURL.resolvingSymlinksInPath().path
+            return p.hasSuffix("/") ? p : (p + "/")
+        }
+
+        let targetPrefix = normalizedPrefix(targetDir)
+        let mediaPrefix = normalizedPrefix(mediaDirectory)
+        var extraPrefixes: [String] = []
+        for dir in extraSourceDirs {
+            let prefix = normalizedPrefix(dir)
+            if prefix != targetPrefix && prefix != mediaPrefix && !extraPrefixes.contains(prefix) {
+                extraPrefixes.append(prefix)
+            }
+        }
+
         var migratedWIDs: [String] = []
         var modified = false
 
         for idx in items.indices {
             guard items[idx].kind == .video,
-                  let wid = items[idx].workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !wid.isEmpty,
-                  let currentPath = items[idx].videoPath else {
+                  let currentPath = items[idx].videoPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !currentPath.isEmpty else {
                 continue
             }
-            let currentStd = URL(fileURLWithPath: currentPath).standardizedFileURL
-            guard currentStd.path.hasPrefix(mediaPrefix),
+            let currentStd = URL(fileURLWithPath: currentPath).standardizedFileURL.resolvingSymlinksInPath()
+            guard !currentStd.path.hasPrefix(targetPrefix),
                   fm.fileExists(atPath: currentStd.path) else {
+                continue
+            }
+
+            let wid = items[idx].workshopItemID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let inMedia = currentStd.path.hasPrefix(mediaPrefix)
+            let inExtraSource = extraPrefixes.contains(where: { currentStd.path.hasPrefix($0) })
+            guard (inMedia && !wid.isEmpty) || inExtraSource else {
                 continue
             }
 
@@ -542,12 +608,12 @@ final class WallpaperLibrary {
             let dstURL = buildUniqueTargetURL(
                 in: targetDir,
                 title: items[idx].title,
-                workshopItemID: wid,
+                workshopItemID: wid.isEmpty ? nil : wid,
                 ext: ext,
                 hashPrefix: hashPrefix,
                 fallbackStem: "workshop"
             )
-            if currentStd.path == dstURL.standardizedFileURL.path {
+            if currentStd.path == dstURL.standardizedFileURL.resolvingSymlinksInPath().path {
                 continue
             }
 
@@ -563,7 +629,7 @@ final class WallpaperLibrary {
             }
 
             items[idx].videoPath = dstURL.path
-            migratedWIDs.append(wid)
+            migratedWIDs.append(wid.isEmpty ? items[idx].id : wid)
             modified = true
         }
 
